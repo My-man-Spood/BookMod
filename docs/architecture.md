@@ -21,12 +21,23 @@ worth getting right before building anything on top of it.
   `webkit2gtk`). This was the one platform risk worth smoke-testing immediately
   rather than discovering later — confirmed working via `tauri dev` (verified with a
   screenshot of the running window).
-- Linux/Wayland quirk: on this dev machine (Hyprland/Wayland), WebKitGTK's newer
-  DMA-BUF rendering path fails with `Failed to create GBM buffer ... Invalid argument`
-  on launch. Fixed by setting `WEBKIT_DISABLE_DMABUF_RENDERER=1`, which forces the
-  older rendering path. Baked into the `tauri` script in `package.json` so
-  `npm run tauri dev` works without remembering the env var. If this surfaces on
-  other machines/GPUs, the same env var is the fix.
+- **Linux/Wayland GPU instability (important):** on this dev machine (Hyprland/Wayland),
+  WebKitGTK's GPU-accelerated rendering actively destabilized the GPU in real time —
+  not just a crash-on-launch, but live graphics corruption affecting other running
+  apps (a game running on a separate monitor). This machine already has known GPU/driver
+  flakiness independent of BookMod. The first fix tried
+  (`WEBKIT_DISABLE_DMABUF_RENDERER=1`, forcing WebKitGTK's older rendering path) only
+  resolved a `Failed to create GBM buffer ... Invalid argument` crash on launch — it
+  did not stop the GPU instability. Adding `WEBKIT_DISABLE_COMPOSITING_MODE=1`, which
+  forces WebKitGTK into fully software-rendered compositing (no GPU use by the webview
+  at all), confirmed stable. Both are baked into the `tauri` script in `package.json`.
+  **If this surfaces again** (new machine, driver update, or this workaround stops
+  being enough), the next step is dropping the embedded webview entirely — the Svelte
+  + epub.js frontend is plain web code and can run as a tab in an already-stable
+  regular browser instead of inside Tauri/WebKitGTK, with native packaging revisited
+  later. Full native rewrite (no browser engine at all, e.g. GTK4 direct) is the last
+  resort — it loses epub.js and its CFI model, which is the one piece of this
+  architecture worth preserving.
 
 ## Frontend framework: Svelte (TypeScript)
 
