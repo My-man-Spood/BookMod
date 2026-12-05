@@ -1,0 +1,56 @@
+/*
+ * BookMod design tokens — single source of truth for the app's visual identity.
+ * See docs/design.md for the reasoning and component patterns built on these.
+ * Change values here, not in component <style> blocks.
+ */
+:root {
+  /* Surfaces — palette: Black / Night Bordeaux / White Smoke / Dusty Taupe / Stone Brown */
+  --color-bg: #0a0908;
+  --color-surface: #1a1512;
+  --color-surface-raised: #5e503f;
+  --color-border: rgba(169, 146, 125, 0.2);
+  --color-border-strong: rgba(169, 146, 125, 0.35);
+
+  /* Text */
+  --color-text: #f2f4f3;
+  --color-text-muted: #a9927d;
+  --color-text-faint: #5e503f;
+
+  /* Accent + status — Night Bordeaux (#49111c) lifted a bit for legibility as
+     foreground; the raw swatch is almost as dark as the background, so it's
+     used at full depth only for soft background washes below. */
+  --color-accent: #a8324a;
+  --color-accent-soft: rgba(73, 17, 28, 0.35);
+  /* Paler accent tint for text sitting on top of --color-accent-soft — the
+     full-strength accent red on its own dark-red wash is low contrast. */
+  --color-accent-text: #e3aab4;
+  --color-error: #f87171;
+  --color-error-soft: rgba(248, 113, 113, 0.12);
+
+  /* Elevation */
+  --shadow-panel: 0 8px 24px rgba(0, 0, 0, 0.45);
+
+  /* Spacing scale (4px base) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  /* Radius */
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+
+  /* Motion — fast and snappy by design, never decorative-slow */
+  --duration-fast: 120ms;
+  --duration-base: 180ms;
+  --ease-snappy: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Typography */
+  --font-sans: Inter, Avenir, Helvetica, Arial, sans-serif;
+  --text-sm: 0.85rem;
+  --text-base: 0.95rem;
+  --text-lg: 1.1rem;
+}

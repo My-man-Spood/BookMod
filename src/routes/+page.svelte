@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
+  import { fly } from "svelte/transition";
+  import { cubicOut } from "svelte/easing";
   import { open } from "@tauri-apps/plugin-dialog";
   import { readFile } from "@tauri-apps/plugin-fs";
   import ePub from "epubjs";
@@ -197,6 +199,11 @@
     showToc = false;
   }
 
+  function closeOverlays() {
+    showToc = false;
+    showSettings = false;
+  }
+
   onDestroy(() => {
     rendition?.destroy();
     book?.destroy();
@@ -238,51 +245,75 @@
   {:else}
     <header>
       <button onclick={backToLibrary}>&larr; Library</button>
-      <button onclick={() => (showToc = !showToc)} disabled={toc.length === 0}>
+      <button
+        class:active={showToc}
+        onclick={() => (showToc = !showToc)}
+        disabled={toc.length === 0}
+      >
         Contents
       </button>
       <span class="meta">{title}{author ? ` — ${author}` : ""}</span>
-      <div class="nav">
-        <button onclick={prev}>&larr; Prev</button>
-        <button onclick={next}>Next &rarr;</button>
-        <button onclick={() => (showSettings = !showSettings)}>Aa</button>
-      </div>
+      <button class:active={showSettings} onclick={() => (showSettings = !showSettings)}>
+        Aa
+      </button>
     </header>
 
     {#if error}
       <p class="error">{error}</p>
     {/if}
+  {/if}
+
+  <div class="reader-body" class:hidden={view !== "reader"}>
+    <div class="viewer" bind:this={viewerEl}></div>
+
+    {#if view === "reader"}
+      <button class="edge-nav edge-nav-prev" onclick={prev} aria-label="Previous page">
+        &larr;
+      </button>
+      <button class="edge-nav edge-nav-next" onclick={next} aria-label="Next page">
+        &rarr;
+      </button>
+    {/if}
+
+    {#if showToc || showSettings}
+      <button
+        class="scrim"
+        onclick={closeOverlays}
+        aria-label="Close panel"
+        transition:fly={{ duration: 120, easing: cubicOut }}
+      ></button>
+    {/if}
+
+    {#if showToc}
+      <nav
+        class="toc-panel"
+        transition:fly={{ x: -240, duration: 160, easing: cubicOut }}
+      >
+        <TocList items={toc} onSelect={goToTocItem} />
+      </nav>
+    {/if}
 
     {#if showSettings}
-      <div class="settings-panel">
+      <div
+        class="settings-panel"
+        transition:fly={{ y: -12, duration: 140, easing: cubicOut }}
+      >
         <div class="settings-row">
           <span>Font size</span>
           <button onclick={() => setFontSize(-10)}>A-</button>
-          <span>{settings.fontSize}%</span>
+          <span class="settings-value">{settings.fontSize}%</span>
           <button onclick={() => setFontSize(10)}>A+</button>
         </div>
         <div class="settings-row">
           <span>Theme</span>
           {#each ["light", "dark", "sepia"] as const as t}
-            <button
-              class:active={settings.theme === t}
-              onclick={() => setTheme(t)}
-            >
+            <button class:active={settings.theme === t} onclick={() => setTheme(t)}>
               {t}
             </button>
           {/each}
         </div>
       </div>
     {/if}
-  {/if}
-
-  <div class="reader-body" class:hidden={view !== "reader"}>
-    {#if showToc}
-      <nav class="toc-panel">
-        <TocList items={toc} onSelect={goToTocItem} />
-      </nav>
-    {/if}
-    <div class="viewer" bind:this={viewerEl}></div>
   </div>
 </main>
 
@@ -290,21 +321,25 @@
   :global(html, body) {
     margin: 0;
     height: 100%;
+    background: var(--color-bg);
   }
 
   main {
     display: flex;
     flex-direction: column;
     height: 100vh;
-    font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
+    font-family: var(--font-sans);
+    background: var(--color-bg);
+    color: var(--color-text);
   }
 
   header {
     display: flex;
     align-items: center;
-    gap: 1rem;
-    padding: 0.75rem 1rem;
-    border-bottom: 1px solid #ddd;
+    gap: var(--space-4);
+    padding: var(--space-3) var(--space-4);
+    background: var(--color-surface);
+    border-bottom: 1px solid var(--color-border);
   }
 
   .meta {
@@ -312,25 +347,23 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    color: #444;
-  }
-
-  .nav {
-    display: flex;
-    gap: 0.5rem;
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
   }
 
   .error {
-    color: #b00020;
-    padding: 0.5rem 1rem;
+    color: var(--color-error);
+    padding: var(--space-2) var(--space-4);
     white-space: pre-wrap;
+    font-size: var(--text-sm);
   }
 
   .error-bar {
     display: flex;
     align-items: center;
-    gap: 1rem;
-    padding-right: 1rem;
+    gap: var(--space-4);
+    padding-right: var(--space-4);
+    background: var(--color-error-soft);
   }
 
   .error-bar .error {
@@ -338,8 +371,8 @@
   }
 
   .empty {
-    color: #888;
-    padding: 1rem;
+    color: var(--color-text-muted);
+    padding: var(--space-4);
   }
 
   .library-grid {
@@ -349,44 +382,56 @@
     display: flex;
     flex-wrap: wrap;
     align-content: start;
-    gap: 1.25rem;
-    padding: 1.25rem;
+    gap: var(--space-5);
+    padding: var(--space-5);
   }
 
   .book-tile {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 0.5rem;
+    gap: var(--space-2);
     width: 140px;
     border: none;
     background: none;
     padding: 0;
     cursor: pointer;
     text-align: center;
+    transition: transform var(--duration-fast) var(--ease-snappy);
+  }
+
+  .book-tile:hover {
+    transform: translateY(-4px);
   }
 
   .cover {
     width: 140px;
     height: 200px;
     object-fit: cover;
-    border-radius: 4px;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
-    background: #eee;
+    border-radius: var(--radius-sm);
+    box-shadow: var(--shadow-panel);
+    background: var(--color-surface-raised);
+    transition: box-shadow var(--duration-fast) var(--ease-snappy);
+  }
+
+  .book-tile:hover .cover {
+    box-shadow:
+      0 12px 28px rgba(0, 0, 0, 0.55),
+      0 0 0 1px var(--color-border-strong);
   }
 
   .cover.placeholder {
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 0.5rem;
-    font-size: 0.85em;
-    color: #555;
-    background: #e0e0e0;
+    padding: var(--space-2);
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
   }
 
   .tile-title {
-    font-size: 0.85em;
+    font-size: var(--text-sm);
+    color: var(--color-text);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -394,62 +439,134 @@
   }
 
   .reader-body {
+    position: relative;
     flex: 1;
     min-height: 0;
-    display: flex;
+    overflow: hidden;
   }
 
   .reader-body.hidden {
     display: none;
   }
 
+  .viewer {
+    width: 100%;
+    height: 100%;
+  }
+
+  /* Edge-hover page controls: invisible until the cursor nears the book's
+     edge, so they never compete visually with the page itself. */
+  .edge-nav {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 72px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background: linear-gradient(to var(--edge-fade-dir, right), rgba(0, 0, 0, 0.18), transparent);
+    color: var(--color-text);
+    font-size: 1.6rem;
+    opacity: 0;
+    cursor: pointer;
+    transition: opacity var(--duration-fast) var(--ease-snappy);
+  }
+
+  .edge-nav:hover {
+    opacity: 1;
+  }
+
+  .edge-nav-prev {
+    left: 0;
+    --edge-fade-dir: right;
+  }
+
+  .edge-nav-next {
+    right: 0;
+    --edge-fade-dir: left;
+  }
+
+  /* Overlay panels sit on top of the content instead of pushing it, so the
+     text never reflows when a panel opens. */
+  .scrim {
+    position: absolute;
+    inset: 0;
+    border: none;
+    background: transparent;
+    z-index: 10;
+    cursor: default;
+    padding: 0;
+  }
+
   .toc-panel {
+    position: absolute;
+    top: 0;
+    left: 0;
+    bottom: 0;
     width: 240px;
-    flex-shrink: 0;
+    z-index: 20;
     overflow-y: auto;
-    padding: 1rem;
-    border-right: 1px solid #ddd;
+    padding: var(--space-4);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-panel);
   }
 
   .settings-panel {
+    position: absolute;
+    top: var(--space-3);
+    right: var(--space-4);
+    z-index: 20;
     display: flex;
     flex-direction: column;
-    gap: 0.5rem;
-    padding: 0.75rem 1rem;
-    border-bottom: 1px solid #ddd;
+    gap: var(--space-3);
+    padding: var(--space-3) var(--space-4);
+    border-radius: var(--radius-md);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-panel);
   }
 
   .settings-row {
     display: flex;
     align-items: center;
-    gap: 0.5rem;
+    gap: var(--space-2);
+    font-size: var(--text-sm);
   }
 
-  .settings-row button.active {
-    border-color: #396cd8;
-    background: #eaf0fe;
-  }
-
-  .viewer {
-    flex: 1;
-    min-height: 0;
+  .settings-value {
+    color: var(--color-text-muted);
+    min-width: 3ch;
+    text-align: center;
   }
 
   button {
-    border-radius: 6px;
-    border: 1px solid #ccc;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--color-border);
     padding: 0.5em 1em;
-    font-size: 0.95em;
-    background: #fff;
+    font-size: var(--text-base);
+    background: var(--color-surface-raised);
+    color: var(--color-text);
     cursor: pointer;
+    transition:
+      border-color var(--duration-fast) var(--ease-snappy),
+      background var(--duration-fast) var(--ease-snappy),
+      color var(--duration-fast) var(--ease-snappy);
   }
 
   button:hover {
-    border-color: #396cd8;
+    border-color: var(--color-accent);
   }
 
   button:disabled {
-    opacity: 0.6;
+    opacity: 0.5;
     cursor: default;
+  }
+
+  button.active {
+    border-color: var(--color-accent);
+    background: var(--color-accent-soft);
+    color: var(--color-accent-text);
   }
 </style>

@@ -37,15 +37,20 @@
   button {
     background: none;
     border: none;
+    border-radius: var(--radius-sm);
     text-align: left;
     cursor: pointer;
-    padding: 0.2rem 0;
-    font-size: 0.9em;
-    color: #333;
+    padding: var(--space-1) var(--space-2);
+    font-size: var(--text-sm);
+    color: var(--color-text);
     width: 100%;
+    transition:
+      background var(--duration-fast) var(--ease-snappy),
+      color var(--duration-fast) var(--ease-snappy);
   }
 
   button:hover {
-    color: #396cd8;
+    color: var(--color-accent-text);
+    background: var(--color-accent-soft);
   }
 </style>
