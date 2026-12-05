@@ -20,8 +20,10 @@ component `<style>` blocks.
    (180ms) with `--ease-snappy`. If a transition feels like it's "playing," it's too
    slow — shorten it before trying a different easing.
 4. **Controls reveal themselves on intent, not by default.** Page-turn controls (the
-   edge-hover prev/next buttons) are invisible until the cursor approaches the book's
-   edge. Chrome should get out of the way of the content being read.
+   edge-hover prev/next buttons) stay faint until the cursor approaches the book's
+   edge, then fade up to fully visible — never a hard pop in/out. Chrome should get
+   out of the way of the content being read without disappearing so completely that
+   its presence has to be rediscovered.
 
 ## Tokens
 
@@ -78,14 +80,39 @@ Used by: prev/next (`.edge-nav`).
 
 - Absolutely positioned full-height strips (`72px` wide) pinned to the left/right edges
   of `.reader-body`.
-- `opacity: 0` by default, `opacity: 1` on `:hover`, transition `var(--duration-fast)
-  var(--ease-snappy)` — the only property that animates is opacity, kept deliberately
-  simple and fast.
+- `opacity: 0.25` at rest (faint but present, not literally invisible — a user
+  shouldn't have to discover they exist), fading to `opacity: 0.95` on `:hover` over
+  180ms with `var(--ease-snappy)`. The only property that animates is opacity.
 - A subtle gradient (`rgba(0,0,0,0.18)` fading to transparent, oriented inward from
-  each edge) gives the revealed control some separation from the page without a hard
-  edge or box.
+  each edge) gives the control some separation from the page at both opacity levels.
 - These sit below the scrim in stacking order, so they don't intercept clicks while a
   panel is open.
+- Also triggerable via `ArrowLeft`/`ArrowRight` (see Keyboard shortcuts below) — the
+  visual control and the key both call the same `next()`/`prev()`.
+
+### Progress indicator
+Used by: `.progress-bar` at the bottom of the reader.
+
+- Absolutely positioned, pinned to the bottom of `.reader-body`, centered, with
+  `pointer-events: none` so it never blocks the edge-nav controls beneath it.
+- A 2px `.progress-track` fill bar (`--color-accent`) plus a small muted text label
+  ("Page X of Y · N%"). Page/total come from epub.js's per-chapter pagination and are
+  available immediately; the whole-book percentage needs `book.locations.generate()`,
+  which runs once per book open and updates the bar a moment after the first page
+  shows (via `rendition.reportLocation()`), so the label briefly shows without a `%`
+  until that resolves.
+- Stays visible at all times (unlike the edge-nav/panel-toggle reveal pattern) —
+  orientation information, not a control, so hiding it would cost more than it saves.
+
+### Keyboard shortcuts
+- `ArrowLeft` / `ArrowRight`: prev/next page, only while a book is open and no panel
+  is showing.
+- `Escape`: closes whichever overlay panel (TOC or settings) is open.
+- Listened for in two places, both routed through the same `handleKeydown`: on
+  `window` (for when focus is in the app chrome) and via `rendition.on("keydown", ...)`
+  (for when focus is inside the book's iframe — epub.js forwards DOM events from the
+  rendered content up to the `Rendition` object, since a cross-document iframe
+  keypress never bubbles to the host `window` on its own).
 
 ### Toggle button
 Used by: "Contents", "Aa" (settings) header buttons.
@@ -99,6 +126,13 @@ Used by: "Contents", "Aa" (settings) header buttons.
   change.
 - Covers without art fall back to a plain `--color-surface-raised` tile showing the
   title, not a broken-image icon.
+- The tile is a `div` wrapping two separate `<button>`s — `.tile-open` (the cover +
+  title, opens the book) and `.tile-delete` (a small circular × in the top-right
+  corner) — never one button nested in another, which HTML (and Tauri's webview)
+  won't render correctly. `.tile-delete` is `opacity: 0` until `.book-tile:hover`,
+  and its own `:hover` tints it with `--color-error` to signal it's destructive.
+  Clicking it calls `confirm()` from `@tauri-apps/plugin-dialog` (native dialog,
+  consistent with the file picker) before removing the library entry.
 
 ### Error banner
 - Sits inline above the content it concerns (library grid or reader), full-width,

@@ -2,7 +2,7 @@
   import { onDestroy, onMount, tick } from "svelte";
   import { fly } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
-  import { open } from "@tauri-apps/plugin-dialog";
+  import { open, confirm } from "@tauri-apps/plugin-dialog";
   import { readFile } from "@tauri-apps/plugin-fs";
   import ePub from "epubjs";
   import type Book from "epubjs/types/book";
@@ -12,6 +12,7 @@
     listBooks,
     addBook,
     updateBook,
+    removeBook,
     blobUrlToDataUrl,
     type BookEntry,
   } from "$lib/library";
@@ -42,10 +43,14 @@
   let settings = $state<ReaderSettings>(DEFAULT_SETTINGS);
   let showSettings = $state(false);
   let missingBook = $state<BookEntry | undefined>(undefined);
+  let progress = $state<{ page: number; total: number; percentage?: number } | undefined>(
+    undefined,
+  );
 
   onMount(async () => {
     books = await listBooks();
     settings = await loadSettings();
+    window.addEventListener("keydown", handleKeydown);
   });
 
   function applyTheme() {
@@ -94,13 +99,31 @@
     rendition.on("displayerror", (err: unknown) => {
       error = `displayerror: ${err instanceof Error ? err.message : JSON.stringify(err)}`;
     });
-    rendition.on("relocated", (location: { start: { cfi: string } }) => {
-      if (currentBook) {
-        void updateBook(currentBook.id, { lastCfi: location.start.cfi });
-      }
-    });
+    rendition.on(
+      "relocated",
+      (location: {
+        start: { cfi: string; percentage?: number; displayed: { page: number; total: number } };
+      }) => {
+        if (currentBook) {
+          void updateBook(currentBook.id, { lastCfi: location.start.cfi });
+        }
+        progress = {
+          page: location.start.displayed.page,
+          total: location.start.displayed.total,
+          percentage: location.start.percentage,
+        };
+      },
+    );
+    rendition.on("keydown", handleKeydown);
     applyTheme();
     await rendition.display(startCfi);
+
+    // Locations need the whole book parsed once, so the book-wide percentage
+    // only becomes available a moment after the first page is displayed —
+    // re-report the current position once it's ready to pick it up.
+    void book.locations.generate(1024).then(() => {
+      rendition?.reportLocation();
+    });
   }
 
   async function importBook() {
@@ -182,7 +205,21 @@
     toc = [];
     showToc = false;
     showSettings = false;
+    progress = undefined;
     view = "library";
+    books = await listBooks();
+  }
+
+  async function deleteBook(entry: BookEntry, e: MouseEvent) {
+    e.stopPropagation();
+    const ok = await confirm(`Remove "${entry.title}" from your library?`, {
+      title: "Remove book",
+      kind: "warning",
+      okLabel: "Remove",
+      cancelLabel: "Cancel",
+    });
+    if (!ok) return;
+    await removeBook(entry.id);
     books = await listBooks();
   }
 
@@ -204,7 +241,24 @@
     showSettings = false;
   }
 
+  function handleKeydown(e: KeyboardEvent) {
+    if (view !== "reader") return;
+    if (e.key === "Escape") {
+      if (showToc || showSettings) closeOverlays();
+      return;
+    }
+    if (showToc || showSettings) return;
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      next();
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      prev();
+    }
+  }
+
   onDestroy(() => {
+    window.removeEventListener("keydown", handleKeydown);
     rendition?.destroy();
     book?.destroy();
   });
@@ -229,14 +283,23 @@
 
     <div class="library-grid">
       {#each books as entry (entry.id)}
-        <button class="book-tile" onclick={() => openEntry(entry)}>
-          {#if entry.coverDataUrl}
-            <img src={entry.coverDataUrl} alt={entry.title} class="cover" />
-          {:else}
-            <div class="cover placeholder">{entry.title}</div>
-          {/if}
-          <span class="tile-title">{entry.title}</span>
-        </button>
+        <div class="book-tile">
+          <button class="tile-open" onclick={() => openEntry(entry)}>
+            {#if entry.coverDataUrl}
+              <img src={entry.coverDataUrl} alt={entry.title} class="cover" />
+            {:else}
+              <div class="cover placeholder">{entry.title}</div>
+            {/if}
+            <span class="tile-title">{entry.title}</span>
+          </button>
+          <button
+            class="tile-delete"
+            onclick={(e) => deleteBook(entry, e)}
+            aria-label={`Remove ${entry.title} from library`}
+          >
+            &times;
+          </button>
+        </div>
       {/each}
       {#if books.length === 0}
         <p class="empty">No books yet — import an EPUB to get started.</p>
@@ -273,6 +336,20 @@
       <button class="edge-nav edge-nav-next" onclick={next} aria-label="Next page">
         &rarr;
       </button>
+    {/if}
+
+    {#if view === "reader" && progress}
+      <div class="progress-bar">
+        <div class="progress-track">
+          <div class="progress-fill" style:width={`${(progress.percentage ?? 0) * 100}%`}></div>
+        </div>
+        <span class="progress-label">
+          Page {progress.page} of {progress.total}
+          {#if progress.percentage !== undefined}
+            &middot; {Math.round(progress.percentage * 100)}%
+          {/if}
+        </span>
+      </div>
     {/if}
 
     {#if showToc || showSettings}
@@ -387,21 +464,58 @@
   }
 
   .book-tile {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: var(--space-2);
+    position: relative;
     width: 140px;
-    border: none;
-    background: none;
-    padding: 0;
-    cursor: pointer;
-    text-align: center;
     transition: transform var(--duration-fast) var(--ease-snappy);
   }
 
   .book-tile:hover {
     transform: translateY(-4px);
+  }
+
+  .tile-open {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--space-2);
+    width: 100%;
+    border: none;
+    background: none;
+    padding: 0;
+    cursor: pointer;
+    text-align: center;
+  }
+
+  .tile-delete {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    z-index: 2;
+    width: 22px;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    line-height: 1;
+    font-size: 1rem;
+    border-radius: 50%;
+    opacity: 0;
+    transition:
+      opacity var(--duration-fast) var(--ease-snappy),
+      border-color var(--duration-fast) var(--ease-snappy),
+      background var(--duration-fast) var(--ease-snappy),
+      color var(--duration-fast) var(--ease-snappy);
+  }
+
+  .book-tile:hover .tile-delete {
+    opacity: 1;
+  }
+
+  .tile-delete:hover {
+    border-color: var(--color-error);
+    background: var(--color-surface-raised);
+    color: var(--color-error);
   }
 
   .cover {
@@ -454,8 +568,8 @@
     height: 100%;
   }
 
-  /* Edge-hover page controls: invisible until the cursor nears the book's
-     edge, so they never compete visually with the page itself. */
+  /* Edge-hover page controls: faint at rest so they don't compete with the
+     page, fading up to fully visible on hover rather than popping in/out. */
   .edge-nav {
     position: absolute;
     top: 0;
@@ -470,13 +584,13 @@
     background: linear-gradient(to var(--edge-fade-dir, right), rgba(0, 0, 0, 0.18), transparent);
     color: var(--color-text);
     font-size: 1.6rem;
-    opacity: 0;
+    opacity: 0.25;
     cursor: pointer;
-    transition: opacity var(--duration-fast) var(--ease-snappy);
+    transition: opacity 180ms var(--ease-snappy);
   }
 
   .edge-nav:hover {
-    opacity: 1;
+    opacity: 0.95;
   }
 
   .edge-nav-prev {
@@ -487,6 +601,38 @@
   .edge-nav-next {
     right: 0;
     --edge-fade-dir: left;
+  }
+
+  .progress-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--space-1);
+    padding: var(--space-2) 0 var(--space-1);
+    pointer-events: none;
+  }
+
+  .progress-track {
+    width: min(320px, 60%);
+    height: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--color-border);
+    overflow: hidden;
+  }
+
+  .progress-fill {
+    height: 100%;
+    background: var(--color-accent);
+    transition: width var(--duration-base) var(--ease-snappy);
+  }
+
+  .progress-label {
+    font-size: var(--text-sm);
+    color: var(--color-text-faint);
   }
 
   /* Overlay panels sit on top of the content instead of pushing it, so the
