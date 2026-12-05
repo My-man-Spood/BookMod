@@ -36,8 +36,9 @@
   // Pagination via CSS multi-column layout, same technique epub.js itself
   // uses (now applied directly to our own container instead of an iframe):
   // column-width is set to the container's own content-box width, so each
-  // column is exactly one screenful, and "turning a page" is scrollLeft
-  // jumping by one container-width. column-gap is set to double the margin
+  // column is exactly one screenful, and "turning a page" is a CSS
+  // translateX jumping by one container-width (see goToPageInChapter for why
+  // it's a transform and not scrollLeft). column-gap is set to double the margin
   // so the visual gap between pages matches the margin at the outer edges —
   // the margin's two contributions (container's own padding, half of the
   // gap on each side) always sum to exactly one container-width per page
@@ -51,6 +52,13 @@
   const PAGE_MARGIN_PX = 120;
 
   let contentEl: HTMLDivElement;
+  // The fixed, never-transformed clipping frame around contentEl — distinct
+  // from it because contentEl itself gets translateX'd to turn pages (see
+  // goToPageInChapter), which also shifts what contentEl.getBoundingClientRect()
+  // reports; anything that needs "where is the visible viewport, on screen,
+  // right now" (hover geometry, page-boundary filtering) must measure against
+  // this element instead, not contentEl.
+  let viewerFrameEl: HTMLDivElement;
   let book: Book | undefined;
 
   let view = $state<"library" | "reader">("library");
@@ -122,17 +130,20 @@
   const HOVER_H_PAD = 2;
 
   function lineRects(el: Element): Rect[] {
-    if (!contentEl) return [];
+    if (!contentEl || !viewerFrameEl) return [];
     // CSS multicol lays subsequent pages out immediately to the right of the
-    // current one, just clipped by .viewer's own overflow:hidden — so a
+    // current one, just clipped by .viewer-frame's own overflow:hidden — so a
     // sentence or paragraph that wraps across a page boundary gets a second
     // getClientRects() fragment sitting entirely outside the page actually
     // on screen. Left in, the staircase/outline logic below tried to
     // connect that invisible off-page fragment to the visible one, drawing
     // one huge shape stretching across both pages. Dropping any fragment
-    // whose center falls outside the viewer's own visible bounds keeps only
-    // what's actually on the current page.
-    const bounds = contentEl.getBoundingClientRect();
+    // whose center falls outside the frame's own visible bounds keeps only
+    // what's actually on the current page. Bounds come from viewerFrameEl,
+    // not contentEl — contentEl itself is the thing that gets translateX'd
+    // to turn pages, so its own bounding rect moves with it, while the
+    // frame stays put representing the actual visible viewport.
+    const bounds = viewerFrameEl.getBoundingClientRect();
     const lineHeight = resolvedLineHeight(el);
     const rects: Rect[] = [];
     // A Range over the element's own content, not el.getClientRects()
@@ -224,7 +235,7 @@
     // preserve — re-clamping the current page index into the new total is
     // the simplest reasonable behavior rather than trying to track exact
     // scroll-fraction across a font-size-dependent relayout.
-    const total = updatePageMetrics();
+    const total = paginateChapter();
     goToPageInChapter(Math.min(currentPageInChapter, total - 1));
   }
 
@@ -258,7 +269,7 @@
     // Font size changes how much text fits per page, so page boundaries
     // shift — same re-clamping approach as a window resize.
     requestAnimationFrame(() => {
-      const total = updatePageMetrics();
+      const total = paginateChapter();
       goToPageInChapter(Math.min(currentPageInChapter, total - 1));
     });
   }
@@ -356,7 +367,7 @@
   }
 
   function processContentHover(e: MouseEvent) {
-    if (!debugMode || !contentEl) return;
+    if (!debugMode || !contentEl || !viewerFrameEl) return;
     const target = e.target as Element | null;
     if (!target) return;
 
@@ -366,8 +377,11 @@
     // than being a fallback for "anywhere over the paragraph but not a
     // sentence span" — that fallback used to fire in the gaps between
     // wrapped lines too, causing a flicker between green/blue on every small
-    // vertical mouse movement within a paragraph.
-    const viewerRect = contentEl.getBoundingClientRect();
+    // vertical mouse movement within a paragraph. Measured against
+    // viewerFrameEl, not contentEl: contentEl is translateX'd to turn pages,
+    // so its own bounding rect moves with it instead of representing the
+    // actual visible viewport the mouse coordinates are in.
+    const viewerRect = viewerFrameEl.getBoundingClientRect();
     const inMargin =
       e.clientX < viewerRect.left + PAGE_MARGIN_PX || e.clientX > viewerRect.right - PAGE_MARGIN_PX;
 
@@ -415,20 +429,90 @@
     return contentEl?.clientWidth || 1;
   }
 
+  const BREAK_MARKER_ATTR = "data-bookmod-break-marker";
+
+  function removeBreakMarkers() {
+    contentEl?.querySelectorAll(`[${BREAK_MARKER_ATTR}]`).forEach((el) => el.remove());
+  }
+
+  // Detects sentences whose rendered fragments land in more than one column
+  // — CSS multicol lays columns out side by side, so a sentence straddling a
+  // page boundary has some line fragments in column N and the rest in
+  // column N+1 — and forces each one to start fresh at the top of the next
+  // column by inserting a zero-size, genuinely block-level marker element
+  // immediately before it, with break-before set on *that*.
+  //
+  // This indirection matters: break-before/break-inside only apply to
+  // block-level boxes per the fragmentation spec, and a sentence wrapper has
+  // to stay a plain inline <span> to wrap normally across several lines —
+  // setting break-before directly on it is a silent no-op (tried first).
+  // Making the sentence itself display: inline-block so break-before would
+  // apply was tried next, but this WebKitGTK build sizes an auto-width
+  // inline-block to the *full column width* inside a multicol flow
+  // regardless of its actual content — confirmed visually, every sentence
+  // rendered on its own line, since nothing that wide can ever share a line
+  // with anything else — and neither max-width: 100% nor width: fit-content
+  // fixed that sizing bug. A dedicated marker sidesteps inline-block
+  // entirely: it's the only thing that's actually block-level, the sentence
+  // itself is never touched, so sentences that don't need fixing keep
+  // perfectly normal inline flow.
+  //
+  // Processed in document order in a single forward pass: forcing a break
+  // before one sentence only ever shifts content *after* it, never before,
+  // and each getClientRects() call below already reflects every marker
+  // inserted earlier in the same pass (it forces a fresh layout read) — so a
+  // cascading effect, where fixing one sentence pushes a later one into a
+  // new split, is naturally picked up without needing a second pass.
+  function fixSentencePageSplits() {
+    if (!contentEl) return;
+
+    removeBreakMarkers();
+
+    for (const el of contentEl.querySelectorAll(`[${SENTENCE_REF_ATTR}]`)) {
+      const rects = Array.from(el.getClientRects());
+      if (rects.length < 2) continue;
+      // Rects come back in reading order (top-to-bottom within a column,
+      // then column-by-column) — within a single column, consecutive line
+      // fragments always move strictly downward. A column/page wrap resets
+      // back near the top of the next column, so a rect whose top is
+      // *above* the previous rect's is the actual signature of a sentence
+      // straddling that boundary. An earlier version of this compared raw
+      // left position against a fixed column-width grid instead, which fired
+      // on almost every multi-line sentence: a line's starting X varies
+      // hugely just from normal word-wrap (continuing mid-line from
+      // whatever came before it), nothing to do with page boundaries, and
+      // that variation is easily larger than half a column's width.
+      const straddles = rects.some((r, i) => i > 0 && r.top < rects[i - 1].top - 1);
+      if (!straddles) continue;
+
+      const marker = document.createElement("span");
+      marker.setAttribute(BREAK_MARKER_ATTR, "");
+      marker.style.display = "block";
+      marker.style.height = "0";
+      marker.style.margin = "0";
+      marker.style.padding = "0";
+      marker.style.fontSize = "0";
+      marker.style.lineHeight = "0";
+      marker.style.setProperty("break-before", "column");
+      marker.style.setProperty("-webkit-column-break-before", "always");
+      el.parentNode?.insertBefore(marker, el);
+    }
+  }
+
+  // Establishes page metrics for the current container size, fixes any
+  // sentence splits that result, then recomputes total pages — fixing
+  // splits can only ever use more space (a forced break leaves a gap at the
+  // bottom of the previous column), so the page count has to be refreshed
+  // after, not just once up front.
+  function paginateChapter(): number {
+    updatePageMetrics();
+    fixSentencePageSplits();
+    return updatePageMetrics();
+  }
+
   // Recomputes column-width from the container's current size (must run after
   // layout, since clientWidth/scrollWidth need the DOM actually painted) and
   // reports how many pages the current chapter now spans.
-  //
-  // Sentences not splitting across a page boundary (see the
-  // [data-bookmod-sentence-ref] CSS rule below) is handled declaratively via
-  // break-inside: avoid, not computed here — an earlier version of this
-  // tried to detect straddling sentences via getClientRects() and force a
-  // break-before on them in JS, but break-before/break-inside are spec'd to
-  // apply only to block-level boxes, and a plain inline <span> (which a
-  // sentence wrapper has to stay, to keep wrapping normally across several
-  // lines) silently ignores them — the JS pass measured real splits
-  // correctly but every "fix" it applied was a no-op. display: inline-block
-  // on the wrapper is what actually makes break-inside apply.
   function updatePageMetrics(): number {
     if (!contentEl) return 1;
     const contentBoxWidth = contentEl.clientWidth - 2 * PAGE_MARGIN_PX;
@@ -455,10 +539,21 @@
     return total;
   }
 
+  // translateX, not scrollLeft: confirmed via the DevTools console that this
+  // WebKitGTK build's scrollWidth for the multicol flow comes out exactly
+  // one page-margin short of where the last column's content actually sits.
+  // scrollLeft = (total-1)*pageStep() is otherwise correct (verified against
+  // every *other* page transition), but gets silently clamped short on the
+  // last page by the browser itself, since you can't scroll past its own
+  // (wrong) computed max no matter what value is assigned — an invisible
+  // trailing spacer, tried first, didn't help either, since it just became
+  // the new (still miscounted) last thing in the flow. A CSS transform has
+  // no "max scrollable width" to get clamped against, so it sidesteps the
+  // bug instead of fighting it.
   function goToPageInChapter(pageIndex: number) {
     if (!contentEl) return;
     const clamped = Math.max(0, Math.min(totalPagesInChapter - 1, pageIndex));
-    contentEl.scrollLeft = clamped * pageStep();
+    contentEl.style.transform = `translateX(-${clamped * pageStep()}px)`;
     currentPageInChapter = clamped;
   }
 
@@ -486,7 +581,7 @@
     const sentenceCount = located.reduce((n, p) => n + p.sentences.length, 0);
     debugDiag = `chapter ${clamped}: ${located.length} paragraphs, ${sentenceCount} sentences located`;
 
-    const total = updatePageMetrics();
+    const total = paginateChapter();
     goToPageInChapter(opts?.toLastPage ? total - 1 : 0);
 
     if (currentBook) {
@@ -733,12 +828,14 @@
 
   <div class="reader-body" class:hidden={view !== "reader"}>
     <div
-      class="viewer"
+      class="viewer-frame"
       role="document"
-      bind:this={contentEl}
+      bind:this={viewerFrameEl}
       onmousemove={handleContentMouseMove}
       onmouseleave={handleContentMouseLeave}
-    ></div>
+    >
+      <div class="viewer" bind:this={contentEl}></div>
+    </div>
 
     {#if hoverPathD}
       <svg class="hover-overlay">
@@ -998,23 +1095,41 @@
     display: none;
   }
 
-  .viewer {
+  /* The outer clipping frame — fixed size, never moves or transforms.
+     .viewer (inner) is what actually gets translateX'd to turn pages; see
+     goToPageInChapter in the script for why it's a CSS transform and not
+     scrollLeft: this WebKitGTK build's scrollWidth for the multicol flow
+     came out short by exactly one page-margin's worth (confirmed directly
+     via the DevTools console), silently clamping any scrollLeft we tried to
+     set on the last page to a position 120px short of where that column's
+     content actually is — no amount of padding/spacer trickery on the
+     content made scrollWidth account for it correctly. A transform has no
+     "max scrollable width" concept to get clamped against, so it sidesteps
+     the whole bug rather than trying to out-guess it. */
+  .viewer-frame {
     width: 100%;
     height: 100%;
     overflow: hidden;
     box-sizing: border-box;
+    position: relative;
+  }
+
+  .viewer {
+    width: 100%;
+    height: 100%;
+    box-sizing: border-box;
+    will-change: transform;
     /* One column = one page, sized to the container's own content-box width
        (see updatePageMetrics in the script) so "turning a page" is just
-       scrollLeft jumping by one container-width. The horizontal padding here
+       translateX jumping by one container-width. The horizontal padding here
        must equal half of column-gap (--page-margin, set from the same
        PAGE_MARGIN_PX in the script) — that's what makes every page's margins
        come out equal: the container's padding only ever applies once, at the
        very start/end of the whole column flow, but since column-width + gap
        always equals exactly one container-width (one page-step), each
-       scrolled-to page ends up framed by the same margin regardless. Extra
-       bottom padding (beyond the normal top padding) reserves room so text
-       never runs under the progress bar, which overlays the bottom of this
-       container. */
+       page ends up framed by the same margin regardless. Extra bottom
+       padding (beyond the normal top padding) reserves room so text never
+       runs under the progress bar, which overlays the bottom of the frame. */
     padding: var(--space-6) var(--page-margin, 64px) calc(var(--space-6) + 56px);
     column-width: var(--page-width, 100%);
     column-gap: calc(var(--page-margin, 64px) * 2);
@@ -1053,11 +1168,19 @@
      genuinely takes effect: if the sentence doesn't fit in the remaining
      column height, the whole box moves to the next column instead of
      splitting. */
-  .viewer :global([data-bookmod-sentence-ref]) {
-    display: inline-block;
-    break-inside: avoid;
-    -webkit-column-break-inside: avoid;
-  }
+  /* Sentence wrappers are deliberately NOT styled here (stay plain inline,
+     the default for a <span>) — see fixSentencePageSplits in the script for
+     why display: inline-block was tried and reverted: this WebKitGTK build
+     sized every inline-block sentence to the full column width regardless
+     of its actual content (confirmed visually — every sentence rendered on
+     its own line, since nothing that wide can ever share a line with
+     anything else), and neither max-width: 100% nor width: fit-content
+     fixed that sizing bug. Sentence-level break avoidance is done by
+     inserting an actual zero-size block-level marker before a sentence that
+     doesn't fit instead (see BREAK_MARKER_ATTR) — a genuinely block-level
+     box is squarely within spec for break-before, sidestepping inline-block
+     entirely rather than fighting its sizing bug.
+     */
 
   .viewer :global(img),
   .viewer :global(svg) {

@@ -113,6 +113,19 @@ async function collectCssText(parsed: Document): Promise<string> {
   return chunks.join("\n");
 }
 
+// Whether `el` is the very first element in `parsedBody`'s content, in
+// document order (ignoring text/comment nodes) — walks up checking for any
+// preceding sibling at each level, since "first" has to account for being
+// nested inside a wrapper div, not just being the first child directly.
+function isFirstElementInBody(parsedBody: Element, el: Element): boolean {
+  let node: Element | null = el;
+  while (node && node !== parsedBody) {
+    if (node.previousElementSibling) return false;
+    node = node.parentElement;
+  }
+  return true;
+}
+
 function applyBreakHints(parsedBody: Element, cssText: string): void {
   if (!cssText.trim()) return;
   const styleEl = document.createElement("style");
@@ -143,7 +156,17 @@ function applyBreakHints(parsedBody: Element, cssText: string): void {
       }
       for (const el of matches) {
         const htmlEl = el as HTMLElement;
+        // A chapter heading having break-before: always in the book's own
+        // CSS is extremely common (the standard way an EPUB marks "start
+        // this chapter on a fresh page") and completely correct in a
+        // continuous-flow reader. But here, each chapter already renders
+        // into its own fresh, empty container (see loadChapter/+page.svelte)
+        // — there's nothing before this element for *this* break to be
+        // separating it from, so honoring it just inserts one genuinely
+        // empty page before the chapter's real content ever appears.
+        const skipBreakBefore = isFirstElementInBody(parsedBody, el);
         for (const [prop, value] of Object.entries(hints)) {
+          if (prop === "break-before" && skipBreakBefore) continue;
           htmlEl.style.setProperty(prop, value);
           if (prop !== "break-inside") {
             htmlEl.style.setProperty(`-webkit-column-${prop}`, value === "avoid" ? "avoid" : "always");
