@@ -6,8 +6,15 @@
   import { readFile } from "@tauri-apps/plugin-fs";
   import ePub from "epubjs";
   import type Book from "epubjs/types/book";
-  import type Rendition from "epubjs/types/rendition";
   import type { NavItem } from "epubjs/types/navigation";
+  import { loadChapter } from "$lib/reader/chapterLoader";
+  import {
+    locateChapter,
+    SENTENCE_REF_ATTR,
+    SENTENCE_HASH_ATTR,
+    PARAGRAPH_REF_ATTR,
+    PARAGRAPH_HASH_ATTR,
+  } from "$lib/mod/locate";
   import {
     listBooks,
     addBook,
@@ -20,15 +27,31 @@
   import {
     loadSettings,
     saveSettings,
-    THEME_RULES,
+    THEME_COLORS,
     DEFAULT_SETTINGS,
     type ReaderSettings,
     type ThemeName,
   } from "$lib/settings";
 
-  let viewerEl: HTMLDivElement;
+  // Pagination via CSS multi-column layout, same technique epub.js itself
+  // uses (now applied directly to our own container instead of an iframe):
+  // column-width is set to the container's own content-box width, so each
+  // column is exactly one screenful, and "turning a page" is scrollLeft
+  // jumping by one container-width. column-gap is set to double the margin
+  // so the visual gap between pages matches the margin at the outer edges —
+  // the margin's two contributions (container's own padding, half of the
+  // gap on each side) always sum to exactly one container-width per page
+  // regardless of the margin's value, which is what keeps page-to-page
+  // stepping distance simply equal to contentEl.clientWidth.
+  // Must stay comfortably bigger than .edge-nav's own width (72px, below) —
+  // the edge-nav buttons sit at the outer edge and physically intercept
+  // mousemove before it ever reaches .viewer's own handler, so if the margin
+  // were no wider than the buttons, there'd be no uncovered strip left for
+  // paragraph-side hover to ever detect.
+  const PAGE_MARGIN_PX = 120;
+
+  let contentEl: HTMLDivElement;
   let book: Book | undefined;
-  let rendition: Rendition | undefined;
 
   let view = $state<"library" | "reader">("library");
   let books = $state<BookEntry[]>([]);
@@ -43,44 +66,445 @@
   let settings = $state<ReaderSettings>(DEFAULT_SETTINGS);
   let showSettings = $state(false);
   let missingBook = $state<BookEntry | undefined>(undefined);
-  let progress = $state<{ page: number; total: number; percentage?: number } | undefined>(
+  let currentChapterIndex = $state(0);
+  let totalChapters = $state(0);
+  let currentPageInChapter = $state(0);
+  let totalPagesInChapter = $state(1);
+  let progress = $derived(
+    totalChapters > 0
+      ? {
+          chapter: currentChapterIndex + 1,
+          totalChapters,
+          page: currentPageInChapter + 1,
+          totalPages: totalPagesInChapter,
+        }
+      : undefined,
+  );
+  let debugMode = $state(false);
+  let hoverInfo = $state<{ kind: "sentence" | "paragraph"; ref: string; hash: string } | undefined>(
     undefined,
   );
+  // A single connected SVG outline path (viewport coordinates) rather than
+  // toggling a CSS class directly on the hovered sentence/paragraph element
+  // — mutating style on an element that's a multicol participant made
+  // WebKitGTK visibly re-layout the whole paginated column on every
+  // mousemove, even though background-color/border-radius are paint-only
+  // properties. An overlay never touches the paginated content at all, so
+  // there's nothing for that container to re-layout over.
+  let hoverPathD = $state("");
+  let hoverKind = $state<"sentence" | "paragraph" | undefined>(undefined);
+  let debugDiag = $state("");
+
+  interface Rect {
+    top: number;
+    left: number;
+    width: number;
+    height: number;
+  }
+
+  // getClientRects() gives each line's content box, which is usually
+  // shorter than the line's actual line-height (the "leading" space is
+  // typically split above/below the glyphs) — stacking those as-is leaves a
+  // visible gap between consecutive highlighted lines. Expanding each rect
+  // to the full resolved line-height, centered on the same midpoint, makes
+  // adjacent lines' rects touch exactly (line boxes are spaced exactly one
+  // line-height apart by definition), closing the gap.
+  function resolvedLineHeight(el: Element): number {
+    const style = getComputedStyle(el);
+    const lh = parseFloat(style.lineHeight);
+    if (style.lineHeight !== "normal" && !isNaN(lh)) return lh;
+    return (parseFloat(style.fontSize) || 16) * 1.2;
+  }
+
+  // A little horizontal breathing room so the outline's own border doesn't
+  // sit directly on top of (and visually clip) the first/last glyph of a
+  // line.
+  const HOVER_H_PAD = 2;
+
+  function lineRects(el: Element): Rect[] {
+    if (!contentEl) return [];
+    // CSS multicol lays subsequent pages out immediately to the right of the
+    // current one, just clipped by .viewer's own overflow:hidden — so a
+    // sentence or paragraph that wraps across a page boundary gets a second
+    // getClientRects() fragment sitting entirely outside the page actually
+    // on screen. Left in, the staircase/outline logic below tried to
+    // connect that invisible off-page fragment to the visible one, drawing
+    // one huge shape stretching across both pages. Dropping any fragment
+    // whose center falls outside the viewer's own visible bounds keeps only
+    // what's actually on the current page.
+    const bounds = contentEl.getBoundingClientRect();
+    const lineHeight = resolvedLineHeight(el);
+    const rects: Rect[] = [];
+    // A Range over the element's own content, not el.getClientRects()
+    // itself: sentence wrappers are display: inline-block (needed so
+    // break-inside: avoid actually applies — see the CSS rule — but an
+    // inline-block element is an atomic box from the outside, so
+    // Element.getClientRects() on it collapses to a single bounding rect
+    // even when its own text wraps across several lines internally. A Range
+    // reflects the underlying text layout directly, independent of what
+    // element it's wrapped in, so it still yields one rect per actual line.
+    const range = el.ownerDocument.createRange();
+    range.selectNodeContents(el);
+    for (const r of range.getClientRects()) {
+      const centerX = r.left + r.width / 2;
+      const centerY = r.top + r.height / 2;
+      if (centerX < bounds.left || centerX > bounds.right || centerY < bounds.top || centerY > bounds.bottom) {
+        continue;
+      }
+      // Only expand short fragments (a sentence's own per-line inline
+      // boxes, which are usually shorter than the full line-height since
+      // "leading" is split above/below the glyphs) up to a full
+      // line-height, to close the gap between stacked lines. A paragraph's
+      // own block-level rect, by contrast, already spans its full multi-
+      // line height — shrinking that down to one line-height around its
+      // center would wrongly clip a whole-paragraph highlight to a single
+      // line in the middle.
+      const height = Math.max(r.height, lineHeight);
+      const top = r.height < lineHeight ? centerY - lineHeight / 2 : r.top;
+      rects.push({ left: r.left - HOVER_H_PAD, width: r.width + HOVER_H_PAD * 2, top, height });
+    }
+    return rects;
+  }
+
+  // Traces a "staircase" polygon around a stack of rects (right edge going
+  // down, left edge going back up) — the outline of their union, assuming
+  // they're already sorted top-to-bottom and each one spans its own line.
+  function staircasePoints(rects: Rect[]): { x: number; y: number }[] {
+    const sorted = [...rects].sort((a, b) => a.top - b.top);
+    const points: { x: number; y: number }[] = [];
+    for (const r of sorted) {
+      points.push({ x: r.left + r.width, y: r.top });
+      points.push({ x: r.left + r.width, y: r.top + r.height });
+    }
+    for (let i = sorted.length - 1; i >= 0; i--) {
+      const r = sorted[i];
+      points.push({ x: r.left, y: r.top + r.height });
+      points.push({ x: r.left, y: r.top });
+    }
+    return points;
+  }
+
+  // Replaces every sharp corner of a closed polygon with a quadratic-curve
+  // fillet: move in by `radius` (clamped to half the shorter adjacent edge,
+  // so short "staircase step" edges don't produce overlapping roundings)
+  // along each adjacent edge, and bridge the two inset points with a
+  // quadratic curve using the original sharp corner as the control point —
+  // the standard technique for rounding an arbitrary polygon's corners.
+  function roundedPolygonPath(rawPoints: { x: number; y: number }[], radius: number): string {
+    const points = rawPoints.filter((p, i) => {
+      const prev = rawPoints[(i - 1 + rawPoints.length) % rawPoints.length];
+      return Math.abs(p.x - prev.x) > 0.5 || Math.abs(p.y - prev.y) > 0.5;
+    });
+    const n = points.length;
+    if (n < 3) return "";
+
+    let d = "";
+    for (let i = 0; i < n; i++) {
+      const prev = points[(i - 1 + n) % n];
+      const curr = points[i];
+      const next = points[(i + 1) % n];
+
+      const toPrev = { x: prev.x - curr.x, y: prev.y - curr.y };
+      const toNext = { x: next.x - curr.x, y: next.y - curr.y };
+      const distPrev = Math.hypot(toPrev.x, toPrev.y);
+      const distNext = Math.hypot(toNext.x, toNext.y);
+      const r = Math.min(radius, distPrev / 2, distNext / 2);
+
+      const enter = { x: curr.x + (toPrev.x / distPrev) * r, y: curr.y + (toPrev.y / distPrev) * r };
+      const exit = { x: curr.x + (toNext.x / distNext) * r, y: curr.y + (toNext.y / distNext) * r };
+
+      d += (i === 0 ? `M ${enter.x} ${enter.y} ` : `L ${enter.x} ${enter.y} `) + `Q ${curr.x} ${curr.y} ${exit.x} ${exit.y} `;
+    }
+    return d + "Z";
+  }
+
+  function handleResize() {
+    if (view !== "reader" || !contentEl) return;
+    // Reflow shifts page boundaries, so there's no exact position to
+    // preserve — re-clamping the current page index into the new total is
+    // the simplest reasonable behavior rather than trying to track exact
+    // scroll-fraction across a font-size-dependent relayout.
+    const total = updatePageMetrics();
+    goToPageInChapter(Math.min(currentPageInChapter, total - 1));
+  }
 
   onMount(async () => {
     books = await listBooks();
     settings = await loadSettings();
     window.addEventListener("keydown", handleKeydown);
+    window.addEventListener("resize", handleResize);
   });
 
   function applyTheme() {
-    if (!rendition) return;
-    for (const [name, rules] of Object.entries(THEME_RULES)) {
-      rendition.themes.register(name, rules);
-    }
-    rendition.themes.select(settings.theme);
-    rendition.themes.fontSize(`${settings.fontSize}%`);
+    if (!contentEl) return;
+    const colors = THEME_COLORS[settings.theme];
+    contentEl.style.setProperty("--chapter-bg", colors.background);
+    contentEl.style.setProperty("--chapter-color", colors.color);
+    contentEl.style.setProperty("--chapter-link", colors.link);
+    contentEl.style.setProperty("--chapter-font-size", `${settings.fontSize}%`);
   }
 
   function setTheme(theme: ThemeName) {
     settings = { ...settings, theme };
     void saveSettings(settings);
-    rendition?.themes.select(theme);
+    applyTheme();
   }
 
   function setFontSize(delta: number) {
     const fontSize = Math.min(200, Math.max(70, settings.fontSize + delta));
     settings = { ...settings, fontSize };
     void saveSettings(settings);
-    rendition?.themes.fontSize(`${fontSize}%`);
+    applyTheme();
+    // Font size changes how much text fits per page, so page boundaries
+    // shift — same re-clamping approach as a window resize.
+    requestAnimationFrame(() => {
+      const total = updatePageMetrics();
+      goToPageInChapter(Math.min(currentPageInChapter, total - 1));
+    });
   }
 
-  async function renderBook(bytes: Uint8Array, startCfi?: string) {
-    rendition?.destroy();
+  // Dev debug overlay: validates the segmenter against real rendered content by
+  // highlighting whatever sentence/paragraph the cursor is over and showing its
+  // ref+hash in the status bar. locateChapter (src/lib/mod/locate.ts) wraps each
+  // sentence in its own <span data-bookmod-sentence-ref/hash> and tags each
+  // paragraph's own block element with data-bookmod-paragraph-ref/hash — those
+  // are real elements in our own document now (not inside an epub.js iframe,
+  // see docs/architecture.md), so a plain mousemove listener and CSS classes are
+  // all this needs. No polling, no Range/rect math: that was all working around
+  // JS event dispatch not reaching iframe content, which no longer applies now
+  // that chapters render directly into this document.
+  const HOVER_CORNER_RADIUS = 6;
+
+  function setHover(kind: "sentence" | "paragraph", el: Element) {
+    const refAttr = kind === "sentence" ? SENTENCE_REF_ATTR : PARAGRAPH_REF_ATTR;
+    const hashAttr = kind === "sentence" ? SENTENCE_HASH_ATTR : PARAGRAPH_HASH_ATTR;
+    hoverInfo = { kind, ref: el.getAttribute(refAttr)!, hash: el.getAttribute(hashAttr)! };
+    hoverKind = kind;
+    hoverPathD = roundedPolygonPath(staircasePoints(lineRects(el)), HOVER_CORNER_RADIUS);
+  }
+
+  function clearHover() {
+    hoverInfo = undefined;
+    hoverKind = undefined;
+    hoverPathD = "";
+  }
+
+  // Line-height gaps between wrapped lines of the same paragraph aren't
+  // inside any sentence <span>'s own box (that's just how inline boxes
+  // work), even though they're still within the paragraph's own box — so
+  // target.closest() alone would gap the highlight out between every line.
+  // Snapping to the paragraph's nearest sentence by vertical distance here
+  // closes that gap, while a genuine paragraph-to-paragraph gap (which lives
+  // in margin space, outside either paragraph's own box) still correctly
+  // finds no containing paragraph at all and falls through to clearing the
+  // hover — exactly the distinction asked for.
+  // Distance from a point to the nearest edge/corner of a rect (0 if the
+  // point is already inside it).
+  function pointToRectDistance(x: number, y: number, rect: DOMRect): number {
+    const dx = Math.max(rect.left - x, 0, x - (rect.left + rect.width));
+    const dy = Math.max(rect.top - y, 0, y - (rect.top + rect.height));
+    return Math.hypot(dx, dy);
+  }
+
+  function nearestSentenceInParagraph(paraEl: Element, clientX: number, clientY: number): Element | null {
+    let best: Element | null = null;
+    let bestDist = Infinity;
+    for (const sentenceEl of paraEl.querySelectorAll(`[${SENTENCE_REF_ATTR}]`)) {
+      // Range, not sentenceEl.getClientRects() directly — sentence wrappers
+      // are display: inline-block (see the CSS rule), an atomic box from
+      // the outside, so the element's own rects collapse to one big
+      // bounding box instead of one per actual line.
+      const range = sentenceEl.ownerDocument.createRange();
+      range.selectNodeContents(sentenceEl);
+      for (const rect of range.getClientRects()) {
+        // Vertical-only distance picked whichever sentence's line happened
+        // to be closest in Y alone, ignoring X — so hovering near the right
+        // end of one line, between it and the next, could snap to a
+        // different sentence that starts at the far left of the next line
+        // just because that line was a hair closer vertically, even though
+        // it was much farther away horizontally. Full 2D point-to-rect
+        // distance accounts for both.
+        const dist = pointToRectDistance(clientX, clientY, rect);
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = sentenceEl;
+        }
+      }
+    }
+    return best;
+  }
+
+  // Raw mousemove fires far more often than the display can even paint —
+  // every pixel of movement, independent of frame rate. Each call below
+  // does several getClientRects()/getBoundingClientRect() reads, and each of
+  // those forces a synchronous layout if one is pending; running that at raw
+  // mousemove frequency (instead of coalesced to "once per frame, with the
+  // latest event") is expensive enough on its own to show up as visible
+  // jank/stutter, independent of whether anything was actually being
+  // mutated — which is why switching to a non-mutating overlay didn't help.
+  let pendingMouseEvent: MouseEvent | null = null;
+  let mouseMoveScheduled = false;
+
+  function handleContentMouseMove(e: MouseEvent) {
+    pendingMouseEvent = e;
+    if (mouseMoveScheduled) return;
+    mouseMoveScheduled = true;
+    requestAnimationFrame(() => {
+      mouseMoveScheduled = false;
+      if (pendingMouseEvent) processContentHover(pendingMouseEvent);
+    });
+  }
+
+  function processContentHover(e: MouseEvent) {
+    if (!debugMode || !contentEl) return;
+    const target = e.target as Element | null;
+    if (!target) return;
+
+    // Paragraph-hover is deliberately restricted to the page's existing
+    // left/right margin gutter (empty space already reserved around the
+    // text column, not reused from anywhere text actually renders) rather
+    // than being a fallback for "anywhere over the paragraph but not a
+    // sentence span" — that fallback used to fire in the gaps between
+    // wrapped lines too, causing a flicker between green/blue on every small
+    // vertical mouse movement within a paragraph.
+    const viewerRect = contentEl.getBoundingClientRect();
+    const inMargin =
+      e.clientX < viewerRect.left + PAGE_MARGIN_PX || e.clientX > viewerRect.right - PAGE_MARGIN_PX;
+
+    if (!inMargin) {
+      const sentenceEl = target.closest(`[${SENTENCE_REF_ATTR}]`);
+      if (sentenceEl) {
+        setHover("sentence", sentenceEl);
+        return;
+      }
+      const paraEl = target.closest(`[${PARAGRAPH_REF_ATTR}]`);
+      if (paraEl) {
+        const nearest = nearestSentenceInParagraph(paraEl, e.clientX, e.clientY);
+        if (nearest) {
+          setHover("sentence", nearest);
+          return;
+        }
+      }
+      clearHover();
+      return;
+    }
+
+    // In the margin gutter itself there's no element to target.closest()
+    // from (it's blank space beside the text), so find whichever paragraph's
+    // own rendered line boxes vertically span this Y position instead.
+    // getClientRects() (not getBoundingClientRect()) matters here: a long
+    // paragraph can fragment across a page/column boundary, and checking
+    // each actual line/fragment box avoids a stale union rect leaking into
+    // the wrong page's margin.
+    for (const candidate of contentEl.querySelectorAll(`[${PARAGRAPH_REF_ATTR}]`)) {
+      for (const rect of candidate.getClientRects()) {
+        if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
+          setHover("paragraph", candidate);
+          return;
+        }
+      }
+    }
+    clearHover();
+  }
+
+  function handleContentMouseLeave() {
+    clearHover();
+  }
+
+  function pageStep(): number {
+    return contentEl?.clientWidth || 1;
+  }
+
+  // Recomputes column-width from the container's current size (must run after
+  // layout, since clientWidth/scrollWidth need the DOM actually painted) and
+  // reports how many pages the current chapter now spans.
+  //
+  // Sentences not splitting across a page boundary (see the
+  // [data-bookmod-sentence-ref] CSS rule below) is handled declaratively via
+  // break-inside: avoid, not computed here — an earlier version of this
+  // tried to detect straddling sentences via getClientRects() and force a
+  // break-before on them in JS, but break-before/break-inside are spec'd to
+  // apply only to block-level boxes, and a plain inline <span> (which a
+  // sentence wrapper has to stay, to keep wrapping normally across several
+  // lines) silently ignores them — the JS pass measured real splits
+  // correctly but every "fix" it applied was a no-op. display: inline-block
+  // on the wrapper is what actually makes break-inside apply.
+  function updatePageMetrics(): number {
+    if (!contentEl) return 1;
+    const contentBoxWidth = contentEl.clientWidth - 2 * PAGE_MARGIN_PX;
+    contentEl.style.setProperty("--page-width", `${Math.max(contentBoxWidth, 1)}px`);
+    contentEl.style.setProperty("--page-margin", `${PAGE_MARGIN_PX}px`);
+    // Images need a definite pixel max-height (not a percentage — that only
+    // resolves against an ancestor with an explicit height, and an image's
+    // immediate parent in book markup is normally auto-height) to actually
+    // be capped to one page's height instead of overflowing into the next
+    // column whenever the image is naturally taller than a page.
+    const styles = getComputedStyle(contentEl);
+    const paddingTop = parseFloat(styles.paddingTop) || 0;
+    const paddingBottom = parseFloat(styles.paddingBottom) || 0;
+    // The extra few pixels of slack matter: this value comes out exactly
+    // equal to the column's own available content height (clientHeight minus
+    // the same padding), and capping an image to precisely that height, with
+    // zero margin, lets sub-pixel layout rounding tip it a fraction of a
+    // pixel over — which is enough for the column algorithm to decide it
+    // doesn't fit and force a break anyway, despite break-inside: avoid.
+    const pageHeight = contentEl.clientHeight - paddingTop - paddingBottom - 4;
+    contentEl.style.setProperty("--page-height", `${Math.max(pageHeight, 1)}px`);
+    const total = Math.max(1, Math.round(contentEl.scrollWidth / pageStep()));
+    totalPagesInChapter = total;
+    return total;
+  }
+
+  function goToPageInChapter(pageIndex: number) {
+    if (!contentEl) return;
+    const clamped = Math.max(0, Math.min(totalPagesInChapter - 1, pageIndex));
+    contentEl.scrollLeft = clamped * pageStep();
+    currentPageInChapter = clamped;
+  }
+
+  async function goToChapter(index: number, opts?: { toLastPage?: boolean }) {
+    if (!book || !contentEl) return;
+    const clamped = Math.max(0, Math.min(totalChapters - 1, index));
+
+    const chapter = await loadChapter(book, clamped);
+    contentEl.innerHTML = chapter.bodyHtml;
+    currentChapterIndex = clamped;
+    applyTheme();
+    // The overlay's rects are plain viewport coordinates, not tied to any
+    // element that gets wiped by the innerHTML replacement above — without
+    // this, a stale highlight could keep floating over the new chapter's
+    // content until the next mousemove happens to update it.
+    clearHover();
+
+    // Column layout needs a layout pass before clientWidth/scrollWidth are
+    // meaningful — tick() flushes Svelte's own updates, but the actual CSS
+    // column reflow happens on the browser's own next frame.
+    await tick();
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+
+    const located = locateChapter(contentEl, clamped);
+    const sentenceCount = located.reduce((n, p) => n + p.sentences.length, 0);
+    debugDiag = `chapter ${clamped}: ${located.length} paragraphs, ${sentenceCount} sentences located`;
+
+    const total = updatePageMetrics();
+    goToPageInChapter(opts?.toLastPage ? total - 1 : 0);
+
+    if (currentBook) {
+      void updateBook(currentBook.id, { lastChapterIndex: clamped });
+    }
+  }
+
+  async function openBookForReading(bytes: Uint8Array, startChapter?: number) {
     book?.destroy();
 
     book = ePub(bytes.buffer as ArrayBuffer);
     await book.ready;
+    // book.ready resolves once metadata/spine/manifest are parsed, but that's
+    // before epub.js finishes generating blob URLs for images (a separate
+    // async step, only gated behind book.opened) — rendering a chapter before
+    // that finishes leaves <img> src as the original relative path from the
+    // EPUB, which the browser can't resolve, showing a broken-image icon.
+    await book.opened;
 
     const metadata = await book.loaded.metadata;
     title = metadata.title ?? "";
@@ -89,41 +513,13 @@
     const navigation = await book.loaded.navigation;
     toc = navigation.toc;
 
+    const spineItems = await book.loaded.spine;
+    totalChapters = spineItems.length;
+
     view = "reader";
     await tick();
 
-    rendition = book.renderTo(viewerEl, {
-      width: "100%",
-      height: "100%",
-    });
-    rendition.on("displayerror", (err: unknown) => {
-      error = `displayerror: ${err instanceof Error ? err.message : JSON.stringify(err)}`;
-    });
-    rendition.on(
-      "relocated",
-      (location: {
-        start: { cfi: string; percentage?: number; displayed: { page: number; total: number } };
-      }) => {
-        if (currentBook) {
-          void updateBook(currentBook.id, { lastCfi: location.start.cfi });
-        }
-        progress = {
-          page: location.start.displayed.page,
-          total: location.start.displayed.total,
-          percentage: location.start.percentage,
-        };
-      },
-    );
-    rendition.on("keydown", handleKeydown);
-    applyTheme();
-    await rendition.display(startCfi);
-
-    // Locations need the whole book parsed once, so the book-wide percentage
-    // only becomes available a moment after the first page is displayed —
-    // re-report the current position once it's ready to pick it up.
-    void book.locations.generate(1024).then(() => {
-      rendition?.reportLocation();
-    });
+    await goToChapter(startChapter ?? 0);
   }
 
   async function importBook() {
@@ -137,7 +533,7 @@
     loading = true;
     try {
       const bytes = await readFile(path);
-      await renderBook(bytes);
+      await openBookForReading(bytes);
 
       let coverDataUrl: string | undefined;
       try {
@@ -173,7 +569,7 @@
     try {
       const bytes = await readFile(entry.filePath);
       currentBook = entry;
-      await renderBook(bytes, entry.lastCfi);
+      await openBookForReading(bytes, entry.lastChapterIndex);
     } catch {
       error = `Couldn't open "${entry.title}" — the file may have been moved or deleted:\n${entry.filePath}`;
       missingBook = entry;
@@ -197,15 +593,14 @@
   }
 
   async function backToLibrary() {
-    rendition?.destroy();
     book?.destroy();
-    rendition = undefined;
     book = undefined;
     currentBook = undefined;
     toc = [];
     showToc = false;
     showSettings = false;
-    progress = undefined;
+    totalChapters = 0;
+    currentChapterIndex = 0;
     view = "library";
     books = await listBooks();
   }
@@ -224,15 +619,24 @@
   }
 
   function next() {
-    rendition?.next();
+    if (currentPageInChapter < totalPagesInChapter - 1) {
+      goToPageInChapter(currentPageInChapter + 1);
+    } else if (currentChapterIndex < totalChapters - 1) {
+      void goToChapter(currentChapterIndex + 1);
+    }
   }
 
   function prev() {
-    rendition?.prev();
+    if (currentPageInChapter > 0) {
+      goToPageInChapter(currentPageInChapter - 1);
+    } else if (currentChapterIndex > 0) {
+      void goToChapter(currentChapterIndex - 1, { toLastPage: true });
+    }
   }
 
   function goToTocItem(href: string) {
-    rendition?.display(href);
+    const section = book?.spine.get(href);
+    if (section) void goToChapter(section.index);
     showToc = false;
   }
 
@@ -259,7 +663,7 @@
 
   onDestroy(() => {
     window.removeEventListener("keydown", handleKeydown);
-    rendition?.destroy();
+    window.removeEventListener("resize", handleResize);
     book?.destroy();
   });
 </script>
@@ -316,6 +720,7 @@
         Contents
       </button>
       <span class="meta">{title}{author ? ` — ${author}` : ""}</span>
+      <button class:active={debugMode} onclick={() => (debugMode = !debugMode)}>Debug</button>
       <button class:active={showSettings} onclick={() => (showSettings = !showSettings)}>
         Aa
       </button>
@@ -327,13 +732,29 @@
   {/if}
 
   <div class="reader-body" class:hidden={view !== "reader"}>
-    <div class="viewer" bind:this={viewerEl}></div>
+    <div
+      class="viewer"
+      role="document"
+      bind:this={contentEl}
+      onmousemove={handleContentMouseMove}
+      onmouseleave={handleContentMouseLeave}
+    ></div>
+
+    {#if hoverPathD}
+      <svg class="hover-overlay">
+        <path
+          d={hoverPathD}
+          class:sentence={hoverKind === "sentence"}
+          class:paragraph={hoverKind === "paragraph"}
+        />
+      </svg>
+    {/if}
 
     {#if view === "reader"}
-      <button class="edge-nav edge-nav-prev" onclick={prev} aria-label="Previous page">
+      <button class="edge-nav edge-nav-prev" onclick={prev} aria-label="Previous chapter">
         &larr;
       </button>
-      <button class="edge-nav edge-nav-next" onclick={next} aria-label="Next page">
+      <button class="edge-nav edge-nav-next" onclick={next} aria-label="Next chapter">
         &rarr;
       </button>
     {/if}
@@ -341,13 +762,14 @@
     {#if view === "reader" && progress}
       <div class="progress-bar">
         <div class="progress-track">
-          <div class="progress-fill" style:width={`${(progress.percentage ?? 0) * 100}%`}></div>
+          <div
+            class="progress-fill"
+            style:width={`${(progress.page / progress.totalPages) * 100}%`}
+          ></div>
         </div>
         <span class="progress-label">
-          Page {progress.page} of {progress.total}
-          {#if progress.percentage !== undefined}
-            &middot; {Math.round(progress.percentage * 100)}%
-          {/if}
+          Chapter {progress.chapter} of {progress.totalChapters}
+          &middot; page {progress.page} of {progress.totalPages}
         </span>
       </div>
     {/if}
@@ -392,6 +814,19 @@
       </div>
     {/if}
   </div>
+
+  {#if view === "reader"}
+    <div class="debug-status">
+      {#if hoverInfo}
+        <span class="debug-kind" class:sentence={hoverInfo.kind === "sentence"} class:paragraph={hoverInfo.kind === "paragraph"}>
+          {hoverInfo.kind}
+        </span>
+        <span class="debug-ref">ref {hoverInfo.ref}</span>
+        <span class="debug-hash">hash {hoverInfo.hash}</span>
+      {/if}
+      <span class="debug-diag">{debugDiag}</span>
+    </div>
+  {/if}
 </main>
 
 <style>
@@ -566,6 +1001,133 @@
   .viewer {
     width: 100%;
     height: 100%;
+    overflow: hidden;
+    box-sizing: border-box;
+    /* One column = one page, sized to the container's own content-box width
+       (see updatePageMetrics in the script) so "turning a page" is just
+       scrollLeft jumping by one container-width. The horizontal padding here
+       must equal half of column-gap (--page-margin, set from the same
+       PAGE_MARGIN_PX in the script) — that's what makes every page's margins
+       come out equal: the container's padding only ever applies once, at the
+       very start/end of the whole column flow, but since column-width + gap
+       always equals exactly one container-width (one page-step), each
+       scrolled-to page ends up framed by the same margin regardless. Extra
+       bottom padding (beyond the normal top padding) reserves room so text
+       never runs under the progress bar, which overlays the bottom of this
+       container. */
+    padding: var(--space-6) var(--page-margin, 64px) calc(var(--space-6) + 56px);
+    column-width: var(--page-width, 100%);
+    column-gap: calc(var(--page-margin, 64px) * 2);
+    /* Without this, the CSS default (balance) tries to spread content evenly
+       across however many columns it thinks it needs — so even a sliver of
+       overflow past one page's height (e.g. from a tall cover image) can get
+       "balanced" into a second, mostly-empty page instead of just spilling
+       into it as normal sequential overflow. */
+    column-fill: auto;
+    background: var(--chapter-bg, var(--color-bg));
+    color: var(--chapter-color, var(--color-text));
+    font-size: var(--chapter-font-size, 100%);
+    line-height: 1.6;
+  }
+
+  .viewer :global(a) {
+    color: var(--chapter-link, var(--color-accent));
+  }
+
+  /* The wrapper itself (chapterLoader.ts tags a standalone image's outermost
+     wrapper with data-bookmod-figure) needs break-inside: avoid too — setting
+     it only on the <img>/<svg> below doesn't reliably stop WebKitGTK from
+     still fragmenting the *ancestor* div across a column boundary. */
+  .viewer :global([data-bookmod-figure]) {
+    break-inside: avoid;
+    -webkit-column-break-inside: avoid;
+  }
+
+  /* display: inline-block is load-bearing, not just for sizing: CSS
+     Fragmentation only applies break-inside/break-before to block-level
+     boxes — a plain inline <span> silently ignores them, which is why an
+     earlier version of this (JS detecting a straddling sentence and setting
+     break-before directly on the inline span) never actually did anything.
+     inline-block creates a block container internally while still
+     participating as inline in the surrounding line, so break-inside: avoid
+     genuinely takes effect: if the sentence doesn't fit in the remaining
+     column height, the whole box moves to the next column instead of
+     splitting. */
+  .viewer :global([data-bookmod-sentence-ref]) {
+    display: inline-block;
+    break-inside: avoid;
+    -webkit-column-break-inside: avoid;
+  }
+
+  .viewer :global(img),
+  .viewer :global(svg) {
+    /* Covers a second real-world pattern alongside plain <img>: Project
+       Gutenberg/ebookmaker-style covers wrap the image in an <svg> with its
+       own width="100%" height="100%" attributes
+       (<div class="x-ebookmaker-cover"><svg ...><image .../></svg></div>).
+       Those attributes map to CSS width/height at low priority, so our own
+       width/height: auto here overrides them — without that override, the
+       pinned 100% width combined with a tall/narrow viewBox computes an auto
+       height taller than one page, no matter what max-height says. */
+    display: block;
+    width: auto;
+    height: auto;
+    max-width: 100%;
+    /* Height-capping (max-height below) generally leaves these narrower than
+       the full column width, so auto margins center the block horizontally
+       instead of sitting flush against the left edge. */
+    margin-left: auto;
+    margin-right: auto;
+    /* Caps height to one page's worth of column space — a definite pixel
+       value (--page-height, set in updatePageMetrics) rather than a
+       percentage, since percentage heights don't resolve through an
+       auto-height parent — so a tall image like a cover page always fits
+       whole within a single page instead of overflowing into the next
+       column's height. */
+    max-height: var(--page-height, 100%);
+    /* Without break-inside: avoid, CSS columns treat an image like any other
+       box that can be sliced at a column boundary — which is what was
+       splitting the cover image across two pages. This tells the column
+       layout to push the whole image into the next column instead of
+       cutting through the middle of it. */
+    break-inside: avoid;
+    -webkit-column-break-inside: avoid;
+    /* Without this, clicking/dragging on an image starts a native WebKit
+       drag-ghost preview (shows as a large blurry copy under the cursor) —
+       images are draggable by default and there's no legitimate use for
+       dragging book images out of the reader. */
+    -webkit-user-drag: none;
+    user-select: none;
+  }
+
+  /* A single connected outline path, not styling applied to the actual
+     sentence/paragraph elements — see hoverPathD in the script for why
+     (mutating style on content participating in the multicol layout caused
+     WebKitGTK to visibly re-layout the whole page on every mousemove). Plain
+     viewport pixel coordinates with no viewBox, so the SVG's own CSS
+     width/height define its coordinate space 1:1. */
+  .hover-overlay {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    pointer-events: none;
+  }
+
+  .hover-overlay path {
+    stroke-linejoin: round;
+  }
+
+  .hover-overlay path.sentence {
+    fill: rgba(34, 197, 94, 0.35);
+    stroke: #22c55e;
+    stroke-width: 1.5;
+  }
+
+  .hover-overlay path.paragraph {
+    fill: rgba(59, 130, 246, 0.15);
+    stroke: #3b82f6;
+    stroke-width: 1.5;
   }
 
   /* Edge-hover page controls: faint at rest so they don't compete with the
@@ -714,5 +1276,63 @@
     border-color: var(--color-accent);
     background: var(--color-accent-soft);
     color: var(--color-accent-text);
+  }
+
+  .debug-status {
+    /* Fixed height, not content-driven: this bar's children change (the
+       hovered-kind badge + ref + hash appear/disappear) on every hover, and
+       since this is a flex child sitting above .viewer, any height change
+       here was resizing .viewer's own available height — which fed back
+       into the page-height calculation and reflowed the whole column layout
+       on every hover. Explicit height + border-box makes this bar's box
+       constant regardless of what it's currently showing. */
+    height: 2.5rem;
+    box-sizing: border-box;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: 0 var(--space-4);
+    background: var(--color-surface);
+    border-top: 1px solid var(--color-border);
+    font-family: monospace;
+    font-size: var(--text-sm);
+    overflow: hidden;
+    white-space: nowrap;
+    /* --color-text-faint (used below by .debug-diag, and previously by the
+       now-removed .debug-hint) is a dark muted brown — nearly invisible
+       against --color-surface's near-black background. --color-text is the
+       high-contrast token; this is the base so unstyled children (like
+       .debug-ref, which sets no color of its own) inherit something legible
+       too. */
+    color: var(--color-text);
+  }
+
+  .debug-kind {
+    padding: 0.1em 0.5em;
+    border-radius: var(--radius-sm);
+    text-transform: uppercase;
+    font-size: 0.75em;
+  }
+
+  .debug-kind.sentence {
+    background: rgba(34, 197, 94, 0.25);
+    color: #22c55e;
+  }
+
+  .debug-kind.paragraph {
+    background: rgba(59, 130, 246, 0.25);
+    color: #3b82f6;
+  }
+
+  .debug-hash {
+    color: var(--color-text-muted);
+  }
+
+  .debug-diag {
+    margin-left: auto;
+    flex-shrink: 0;
+    color: var(--color-text-muted);
+    font-size: 0.8em;
   }
 </style>

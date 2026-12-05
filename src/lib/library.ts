@@ -6,7 +6,7 @@ export interface BookEntry {
   author: string;
   filePath: string;
   coverDataUrl?: string;
-  lastCfi?: string;
+  lastChapterIndex?: number;
   importedAt: string;
 }
 

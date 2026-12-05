@@ -9,25 +9,13 @@ export interface ReaderSettings {
 
 export const DEFAULT_SETTINGS: ReaderSettings = { fontSize: 100, theme: "light" };
 
-// Selectors are scoped to the theme's own class because epub.js injects each
-// theme's rules into its own permanently-appended <style> tag (never removed,
-// only ever added to) and simply toggles a class on <body> to switch between
-// them. Unscoped selectors (e.g. bare "body") would all stay live at once, so
-// whichever theme's <style> tag was inserted last in the DOM always wins the
-// cascade — which is why switching back off a previously-unused theme would
-// silently fail to take effect.
-export const THEME_RULES: Record<ThemeName, Record<string, Record<string, string>>> = {
-  light: {
-    "body.light": { background: "#ffffff", color: "#111111" },
-  },
-  dark: {
-    "body.dark": { background: "#1e1e1e", color: "#dddddd" },
-    "body.dark a": { color: "#8ab4f8" },
-  },
-  sepia: {
-    "body.sepia": { background: "#f4ecd8", color: "#5b4636" },
-    "body.sepia a": { color: "#5b4636" },
-  },
+// Applied directly as CSS variables on the chapter content container (see
+// +page.svelte) — there's no epub.js Themes manager anymore, content renders
+// straight into our own document rather than an iframe.
+export const THEME_COLORS: Record<ThemeName, { background: string; color: string; link: string }> = {
+  light: { background: "#ffffff", color: "#111111", link: "#1a56db" },
+  dark: { background: "#1e1e1e", color: "#dddddd", link: "#8ab4f8" },
+  sepia: { background: "#f4ecd8", color: "#5b4636", link: "#5b4636" },
 };
 
 const STORE_PATH = "settings.json";

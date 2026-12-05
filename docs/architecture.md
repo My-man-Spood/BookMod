@@ -33,11 +33,25 @@ worth getting right before building anything on top of it.
   at all), confirmed stable. Both are baked into the `tauri` script in `package.json`.
   **If this surfaces again** (new machine, driver update, or this workaround stops
   being enough), the next step is dropping the embedded webview entirely — the Svelte
-  + epub.js frontend is plain web code and can run as a tab in an already-stable
-  regular browser instead of inside Tauri/WebKitGTK, with native packaging revisited
-  later. Full native rewrite (no browser engine at all, e.g. GTK4 direct) is the last
-  resort — it loses epub.js and its CFI model, which is the one piece of this
-  architecture worth preserving.
+  frontend is plain web code and can run as a tab in an already-stable regular browser
+  instead of inside Tauri/WebKitGTK, with native packaging revisited later. Full native
+  rewrite (no browser engine at all, e.g. GTK4 direct) is the last resort.
+- **iframe event dispatch is broken in this webview — architecturally load-bearing,
+  not a workaround (important):** while building the dev debug overlay (hover-to-
+  inspect segmenter output), discovered that JS event dispatch into an epub.js-managed
+  iframe's content document does not work at all here — confirmed across mousemove,
+  click, and even epub.js's own internal keydown-forwarding (the same mechanism
+  page-turning depended on), using multiple independent attachment methods. Confirmed
+  via an isolated test (git stash to the last-committed baseline) that this isn't a
+  regression from any BookMod code. Confirmed via a direct test (relaunching with
+  `WEBKIT_DISABLE_COMPOSITING_MODE` removed, keeping only the DMABUF fix) that it is
+  *not* caused by the GPU-stability workaround above either — event dispatch stayed
+  broken with compositing re-enabled. Native engine behavior that doesn't route through
+  JS dispatch (text selection, the `:hover` pseudo-class) kept working throughout. This
+  is a hard blocker for the planned mod system, which needs real in-place interactivity
+  (editable text, custom decorations, click-driven UI) — no amount of polling native
+  state substitutes for actual keystroke/click handling. Resolution: **dropped epub.js's
+  `Rendition`/iframe rendering entirely** — see below.
 
 ## Frontend framework: Svelte (TypeScript)
 
@@ -45,47 +59,80 @@ Compiles away at build time — no virtual DOM, no shipped framework runtime —
 keeps the bundle small and matches Tauri's lightweight-by-default philosophy. Chosen
 over Vue/React mainly for lower conceptual overhead.
 
-## EPUB rendering: epub.js, not hand-rolled
+## EPUB rendering: epub.js for parsing only, custom rendering (no iframe)
 
 An EPUB is a zip of XHTML + CSS + an OPF manifest/spine + a NAV/NCX table of contents.
-Rather than hand-rolling pagination/reflow in Rust or custom JS, the frontend uses
-epub.js inside the webview:
+epub.js's `Book`/`Spine`/`Section` classes handle all of that parsing — zip extraction,
+OPF manifest, spine order, NCX/NAV table of contents, and (via `Section.render()`)
+asset URL resolution (relative image/CSS paths rewritten to usable URLs) — and that
+part is kept; it has nothing to do with the broken piece.
 
-- Pagination, reflow across font sizes, embedded fonts, images, RTL/vertical text are
-  already handled — these are deep, fiddly problems not worth re-solving.
-- epub.js addresses locations in a book via **CFIs (Canonical Fragment Identifiers)**,
-  e.g. `epubcfi(/6/14!/4/2/14/1:0)` — stable addresses into the book's DOM that survive
-  reflow/font changes.
+**epub.js's `Rendition` (the iframe-per-section renderer) is not used at all**, because
+of the iframe event-dispatch dead end above. Instead, `src/lib/reader/chapterLoader.ts`
+calls `section.render(book.load.bind(book))` to get a fully-resolved XHTML string, then
+the reader (`src/routes/+page.svelte`) parses that and injects the chapter's body
+content directly into a container in the app's own document — no iframe boundary, so
+real `mousemove`/`click`/keydown event listeners work normally throughout.
 
-**Why CFIs matter beyond v1:** a future mod format needs to anchor instructions
-("replace this paragraph") at a granularity that survives reflow and (ideally) minor
-edition differences. CFIs are exactly that granularity. Building the reader's position
-tracking on CFIs now means the mod anchor system later reuses existing infrastructure
-instead of requiring a redesign.
+Consequences of that trade, made deliberately rather than discovered the hard way:
 
-Rust reads the file bytes off disk and hands them to the frontend; epub.js does all
-parsing/rendering/pagination/TOC/location-tracking from there.
+- **The book's own CSS is dropped, not applied** — with one narrow, deliberate
+  exception. `chapterLoader.ts` never applies the parsed `<head>`'s `<style>`/`<link>`
+  tags as styling; our own typography applies instead (see `THEME_COLORS` in
+  `src/lib/settings.ts`, applied as CSS variables on the chapter container). The
+  exception: `break-before`/`break-after`/`break-inside` (and the older
+  `page-break-*` spelling) are pulled out of the book's stylesheets and re-applied as
+  inline styles on the matching elements (`collectCssText`/`applyBreakHints` in
+  `chapterLoader.ts`, via a throwaway `<style media="not all">` just to get a real
+  CSSOM parse of arbitrary selectors). These are how an EPUB author marks "this is
+  genuinely a new page" — a title page ending before a table of contents, a chapter
+  starting — which plain height-based pagination has no other way to know, since nothing
+  in the markup itself distinguishes a conceptual page boundary from any other sibling
+  element. Revisit further CSS support later if specific books' formatting turns out to
+  matter beyond this (tables, pull quotes, etc.) — not a priority now, since the mod
+  system's interactivity needs come first and in the common case plain text is most of
+  what a reader needs anyway.
+- **Scripts and inline event-handler attributes are always stripped**
+  (`chapterLoader.ts`) — there's no iframe sandbox anymore, so a book's embedded
+  `<script>` would otherwise run with full access to the app's own document.
+- **Pagination is our own**, not epub.js's CSS-column engine. v1 of this is simplest
+  possible: one chapter at a time, continuously scrollable, Prev/Next navigate between
+  chapters (not sub-chapter pages). Page-level pagination (and matching single/double
+  page layout) is a later refinement, not blocking.
+- **CFIs are gone.** They were epub.js/iframe-DOM-specific addresses; with no iframe
+  and no `Rendition`, there's nothing for them to address into. The reader's own
+  "resume where I left off" position is now just the last-opened chapter index
+  (`lastChapterIndex`), not sub-chapter-precise yet. Mod anchors never depended on CFIs
+  in the first place — see `modding.md`'s `chapter:paragraph:sentence` scheme, which
+  this rendering approach actually fits *better*: `locateChapter`
+  (`src/lib/mod/locate.ts`) wraps each sentence in a real, addressable
+  `<span data-bookmod-sentence-ref>` directly in the app's own document, exactly the
+  kind of real DOM node the future interactive mod UI will need to hang behavior off of
+  anyway.
+
+Rust reads the file bytes off disk and hands them to the frontend; epub.js parses the
+archive/manifest/spine/navigation, and the frontend renders chapters itself from there.
 
 ## Data model (v1)
 
-- **Library index**: `{id, title, author, cover, filePath, lastPosition (CFI),
-  importedAt}` per book. Stored locally (JSON file or SQLite via
-  `tauri-plugin-sql` in the app-data-dir) — decision deferred until the library view
-  is built, since v1 will likely only have a handful of entries and either is fine.
+- **Library index**: `{id, title, author, cover, filePath, lastChapterIndex,
+  importedAt}` per book. Stored locally (JSON file via `tauri-plugin-store` in the
+  app-data-dir).
 - **Book files**: referenced by path, not copied into app storage. These are the
   user's own files; no hosting/duplication concern. Need to handle the
   moved/deleted-file case gracefully (re-prompt to relocate) when it comes up.
-- **Reading position**: stored as a CFI, not a page number. Page numbers aren't
-  stable across font-size changes; CFIs are, and it's the same addressing scheme the
-  mod system will need later.
+- **Reading position**: stored as a chapter index, not a CFI or page number (see
+  above) — coarser than the old CFI-based position (resumes at the top of the last
+  chapter, not the exact scroll offset within it); fine-grained resume is a later
+  refinement once sub-chapter position tracking is worth building.
 
 ## v1 components
 
 1. **Importer** — file dialog → parse EPUB metadata (title/author/cover) → add to
    library index.
 2. **Library view** — grid of imported books with covers, click to open.
-3. **Reader view** — epub.js-rendered content, chapter/TOC navigation, pagination,
-   persists last CFI position.
+3. **Reader view** — chapter rendered directly into the app's own document (no
+   iframe), chapter/TOC navigation, persists last chapter index.
 4. **Settings** — font size, theme (light/dark/sepia), margin/line-height.
 
 No mod engine, no authoring UI in this phase.
