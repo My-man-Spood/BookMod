@@ -9,17 +9,24 @@ export interface ReaderSettings {
 
 export const DEFAULT_SETTINGS: ReaderSettings = { fontSize: 100, theme: "light" };
 
+// Selectors are scoped to the theme's own class because epub.js injects each
+// theme's rules into its own permanently-appended <style> tag (never removed,
+// only ever added to) and simply toggles a class on <body> to switch between
+// them. Unscoped selectors (e.g. bare "body") would all stay live at once, so
+// whichever theme's <style> tag was inserted last in the DOM always wins the
+// cascade — which is why switching back off a previously-unused theme would
+// silently fail to take effect.
 export const THEME_RULES: Record<ThemeName, Record<string, Record<string, string>>> = {
   light: {
-    body: { background: "#ffffff", color: "#111111" },
+    "body.light": { background: "#ffffff", color: "#111111" },
   },
   dark: {
-    body: { background: "#1e1e1e", color: "#dddddd" },
-    a: { color: "#8ab4f8" },
+    "body.dark": { background: "#1e1e1e", color: "#dddddd" },
+    "body.dark a": { color: "#8ab4f8" },
   },
   sepia: {
-    body: { background: "#f4ecd8", color: "#5b4636" },
-    a: { color: "#5b4636" },
+    "body.sepia": { background: "#f4ecd8", color: "#5b4636" },
+    "body.sepia a": { color: "#5b4636" },
   },
 };
 
