@@ -77,6 +77,11 @@ rule at every level, and it nests:
   addressed exactly like a real chapter: `3+1:1:1` is the first sentence of the first
   paragraph of that new chapter.
 
+`N` can be `0`, at any level, meaning "after nothing" — i.e. before whatever's
+currently first — even though nothing is ever actually numbered 0: `3:28:0+1` is a new
+sentence before paragraph 28's current first one. The rule needs no special case for
+this; "after existing N" already means exactly that when N happens to be 0.
+
 ### Content granularity: sentence-only, no exceptions but deletion
 
 A `changes` entry only carries `content` when it's an insert or replace. **Content is

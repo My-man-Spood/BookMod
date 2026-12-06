@@ -241,17 +241,38 @@ function applyChange(
   }
 
   if (parsed.sentence.insertSlot !== undefined) {
-    const gapKey = `${paragraphEl.ref}:${parsed.sentence.base}`;
-    const afterEl =
-      state.insertedAfterGap.get(gapKey) ??
-      paragraphEl.sentences.find((s) => s.ref === `${paragraphEl.ref}:${parsed.sentence!.base}`)?.element;
-    if (!afterEl || !afterEl.isConnected) return { ref: change.ref, status: "not-found" };
     if (change.content === null) {
       return { ref: change.ref, status: "unsupported", detail: "an inserted sentence needs content" };
     }
-    const doc = afterEl.ownerDocument;
+    const gapKey = `${paragraphEl.ref}:${parsed.sentence.base}`;
+    const chainedAfter = state.insertedAfterGap.get(gapKey);
+    // A second (or later) insert into the same gap always chains after
+    // whatever the previous one in this gap became — true regardless of
+    // which end of the paragraph the gap is at, which is why this check
+    // comes before the base === 0 special case below, not inside it.
+    let referenceEl = chainedAfter;
+    let placeBefore = false;
+    if (!referenceEl) {
+      if (parsed.sentence.base === 0) {
+        // "0+k": the "N+k means after existing N" rule generalizes down to
+        // N=0 meaning "after nothing" — i.e. before the paragraph's own
+        // first sentence — even though no sentence is actually numbered 0.
+        referenceEl = paragraphEl.sentences[0]?.element;
+        placeBefore = true;
+      } else {
+        referenceEl = paragraphEl.sentences.find((s) => s.ref === `${paragraphEl.ref}:${parsed.sentence!.base}`)
+          ?.element;
+      }
+    }
+    if (!referenceEl || !referenceEl.isConnected) return { ref: change.ref, status: "not-found" };
+
+    const doc = referenceEl.ownerDocument;
     const span = createInsertedSpan(doc, change.content);
-    afterEl.after(doc.createTextNode(" "), span);
+    if (placeBefore) {
+      referenceEl.before(span, doc.createTextNode(" "));
+    } else {
+      referenceEl.after(doc.createTextNode(" "), span);
+    }
     state.insertedAfterGap.set(gapKey, span);
     return { ref: change.ref, status: "applied" };
   }

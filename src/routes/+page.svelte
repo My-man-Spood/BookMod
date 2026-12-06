@@ -2,8 +2,8 @@
   import { onDestroy, onMount, tick } from "svelte";
   import { fly } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
-  import { open, confirm } from "@tauri-apps/plugin-dialog";
-  import { readFile } from "@tauri-apps/plugin-fs";
+  import { open, save, confirm } from "@tauri-apps/plugin-dialog";
+  import { readFile, writeTextFile } from "@tauri-apps/plugin-fs";
   import ePub from "epubjs";
   import type Book from "epubjs/types/book";
   import type { NavItem } from "epubjs/types/navigation";
@@ -15,8 +15,10 @@
     PARAGRAPH_REF_ATTR,
     PARAGRAPH_HASH_ATTR,
     type ChapterBoundary,
+    type LocatedParagraph,
   } from "$lib/mod/locate";
-  import { applyMods, CHANGED_ATTR, type BookMod, type ApplyResult } from "$lib/mod/apply";
+  import { applyMods, CHANGED_ATTR, type BookMod, type BookModChange, type ApplyResult } from "$lib/mod/apply";
+  import { reconcileParagraphEdit, type OriginalSentence } from "$lib/mod/reconcile";
   import {
     listBooks,
     addBook,
@@ -181,10 +183,19 @@
     const currentPage = Math.max(1, Math.round(overallProgress * totalPages));
     return { currentPage, totalPages };
   });
-  let debugMode = $state(false);
+  // Whether sentence/paragraph hover highlights show at all — originally
+  // framed as a "debug" toggle, but it's really a mod-visualization tool:
+  // seeing exactly where sentence/paragraph boundaries fall, which doubles
+  // as how author mode's click-to-edit (see enterEditMode below) finds what
+  // was clicked.
+  let showModViz = $state(false);
   let hoverInfo = $state<{ kind: "sentence" | "paragraph"; ref: string; hash: string } | undefined>(
     undefined,
   );
+  // The actual hovered element, alongside hoverInfo's ref/hash strings —
+  // needed by enterEditMode to position the edit overlay and read/replace
+  // its real text, not just report its identity.
+  let hoveredElement = $state<Element | undefined>(undefined);
   // A single connected SVG outline path (viewport coordinates) rather than
   // toggling a CSS class directly on the hovered sentence/paragraph element
   // — mutating style on an element that's a multicol participant made
@@ -201,6 +212,54 @@
   // pass: nothing persists a book's active mod list yet.
   let activeMods = $state<BookMod[]>([]);
   let modStatus = $state("");
+
+  // Author mode: the reader view, plus a draft .bookmod being built live
+  // (see docs/modding.md's "deferred" authoring-tooling note — this is that
+  // tooling's first real slice). draftMod/draftModPath exist only while
+  // authorMode is true; the file itself is created immediately on disk when
+  // the mod is first created (createMod), not deferred to an explicit save
+  // — editMod just reopens it from disk when the pencil button is clicked.
+  let authorMode = $state(false);
+  let draftMod = $state<BookMod | undefined>(undefined);
+  let draftModPath = $state<string | undefined>(undefined);
+
+  // In-place sentence/paragraph editing (author mode only) — clicking a
+  // mod-viz highlight (see processContentHover/showModViz) makes the real
+  // element itself contenteditable, in place, rather than overlaying a
+  // separately-positioned textarea on top of it. A rectangular overlay
+  // can't reproduce a sentence's own ragged, line-wrapped shape — its
+  // later lines start at the column's left edge, not wherever the
+  // sentence's own text happens to begin on the line before it — which
+  // was visibly shifting text sideways on click. contenteditable has no
+  // such mismatch: it's the same element, laid out the same way, the
+  // whole time. See enterEditMode/cancelEdit/confirmEdit.
+  let editingKind = $state<"sentence" | "paragraph" | undefined>(undefined);
+  let editingRef = $state("");
+  let editingHash = $state("");
+  let editingElement = $state<Element | undefined>(undefined);
+  let editingOriginalText = $state("");
+  // A structural snapshot for reverting (cancelEdit) — restoring via
+  // innerHTML instead of textContent, because textContent collapses to one
+  // plain text node and so would destroy any sentence <span>s (and their
+  // own data-bookmod-changed tags from an earlier edit) nested inside
+  // whatever's being reverted, wiping out unrelated orange highlights that
+  // happened to live in the same paragraph. Not reactive — nothing in the
+  // template reads it.
+  let editingOriginalHTML = "";
+  // Only used to float the Delete/Cancel toolbar near the text — never to
+  // position an overlay over it, so taking just the first line's own rect
+  // (not a merged bounding box) is fine here.
+  let editingRect = $state<Rect | undefined>(undefined);
+  // Snapshot of the paragraph's own sentence list (ref/hash/current text),
+  // for reconcileParagraphEdit to diff a paragraph rewrite against — see
+  // confirmEdit. Empty/unused when editing a sentence.
+  let editingOriginalSentences: OriginalSentence[] = [];
+
+  // The last full chapter load's located (ref/hash-tagged) paragraphs — see
+  // goToChapter. Kept around so enterEditMode can look up a paragraph's own
+  // sentence list without re-running locateChapter, which would just read
+  // the same tags back anyway (see locateChapter's "already wrapped" path).
+  let currentLocated: LocatedParagraph[] = [];
 
   function applyActiveMods(located: Parameters<typeof applyMods>[1]) {
     if (activeMods.length === 0) {
@@ -228,10 +287,25 @@
             .join("; ")})`;
   }
 
-  // Attaches a .bookmod file to a library entry persistently (library.ts's
-  // BookEntry.mods) — loaded automatically on every future "Read" via
-  // openBookForReading/loadStoredMods, no per-session re-loading needed.
-  async function addModToBook(entry: BookEntry) {
+  // Adds { path, name } to entry.mods (library.ts's BookEntry.mods) if it's
+  // not there already, persists it, and refreshes books/selectedBook so the
+  // details panel reflects it immediately — the common tail of loadModFile
+  // (picking an existing file) and createMod (just having written a new
+  // one).
+  async function attachModToBook(entry: BookEntry, path: string, name: string) {
+    const existing = entry.mods ?? [];
+    if (existing.some((m) => m.path === path)) return;
+    const mods = [...existing, { path, name }];
+    await updateBook(entry.id, { mods });
+    books = await listBooks();
+    selectedBook = books.find((b) => b.id === entry.id) ?? selectedBook;
+  }
+
+  // "Load Mod": attaches an existing .bookmod file someone else wrote (or
+  // one authored elsewhere) to this book's list — loaded automatically on
+  // every future "Read" via openBookForReading/loadStoredMods. See
+  // createMod for starting a brand new one instead.
+  async function loadModFile(entry: BookEntry) {
     const path = await open({
       multiple: false,
       filters: [{ name: "BookMod", extensions: ["bookmod", "json"] }],
@@ -245,12 +319,7 @@
         error = "That file doesn't look like a valid .bookmod (missing meta.id or changes).";
         return;
       }
-      const existing = entry.mods ?? [];
-      if (existing.some((m) => m.path === path)) return;
-      const mods = [...existing, { path, name: mod.meta.name || mod.meta.id }];
-      await updateBook(entry.id, { mods });
-      books = await listBooks();
-      selectedBook = books.find((b) => b.id === entry.id) ?? selectedBook;
+      await attachModToBook(entry, path, mod.meta.name || mod.meta.id);
     } catch (e) {
       error = `Failed to load mod: ${e instanceof Error ? e.message : String(e)}`;
     }
@@ -466,9 +535,12 @@
     });
   }
 
-  // Dev debug overlay: validates the segmenter against real rendered content by
-  // highlighting whatever sentence/paragraph the cursor is over and showing its
-  // ref+hash in the status bar. locateChapter (src/lib/mod/locate.ts) wraps each
+  // Mod-visualization overlay (showModViz): highlights whatever sentence/
+  // paragraph the cursor is over and shows its ref+hash in the status bar —
+  // originally built to validate the segmenter against real rendered
+  // content, but it's also exactly how author mode knows what a click
+  // landed on (see enterEditMode). locateChapter (src/lib/mod/locate.ts)
+  // wraps each
   // sentence in its own <span data-bookmod-sentence-ref/hash> and tags each
   // paragraph's own block element with data-bookmod-paragraph-ref/hash — those
   // are real elements in our own document now (not inside an epub.js iframe,
@@ -498,6 +570,7 @@
     const hashAttr = kind === "sentence" ? SENTENCE_HASH_ATTR : PARAGRAPH_HASH_ATTR;
     hoverInfo = { kind, ref: el.getAttribute(refAttr)!, hash: el.getAttribute(hashAttr)! };
     hoverKind = kind;
+    hoveredElement = el;
     const rects = lineRects(el);
     const shapeRects = kind === "paragraph" ? boundingRect(rects) : rects;
     hoverPathD = roundedPolygonPath(staircasePoints(shapeRects), HOVER_CORNER_RADIUS);
@@ -507,6 +580,7 @@
     hoverInfo = undefined;
     hoverKind = undefined;
     hoverPathD = "";
+    hoveredElement = undefined;
   }
 
   // Persistent (not hover-driven) highlight over every sentence a mod has
@@ -521,12 +595,16 @@
   let changedPathD = $state("");
 
   function updateChangedHighlights() {
-    if (!debugMode || !contentEl) {
+    if (!showModViz || !contentEl) {
       changedPathD = "";
       return;
     }
     const paths: string[] = [];
     for (const el of contentEl.querySelectorAll(`[${CHANGED_ATTR}]`)) {
+      // Editing an already-modded sentence gets its own red "editing"
+      // outline (see enterEditMode) — skip it here so it doesn't also keep
+      // its orange "changed" one stacked underneath at the same time.
+      if (el === editingElement) continue;
       const rects = lineRects(el);
       if (rects.length === 0) continue;
       paths.push(roundedPolygonPath(staircasePoints(rects), HOVER_CORNER_RADIUS));
@@ -597,7 +675,12 @@
   }
 
   function processContentHover(e: MouseEvent) {
-    if (!debugMode || !contentEl || !viewerFrameEl) return;
+    // Frozen on whatever was being edited when editing started (see
+    // enterEditMode/endEditMode) — the highlight is meant to stay put on the
+    // thing actually being edited, not jump to wherever the mouse passes
+    // next (e.g. over the floating toolbar).
+    if (editingRef) return;
+    if (!showModViz || !contentEl || !viewerFrameEl) return;
     const target = e.target as Element | null;
     if (!target) return;
 
@@ -665,6 +748,234 @@
 
   function handleContentMouseLeave() {
     clearHover();
+  }
+
+  function handleContentClick(e: MouseEvent) {
+    // While already editing, a click just repositions the caret — contenteditable
+    // handles that natively; re-running enterEditMode on it would stomp
+    // editingOriginalText with whatever's been typed so far.
+    if (editingElement) return;
+    if (!authorMode || !showModViz || !hoverInfo || !hoveredElement) return;
+    enterEditMode(hoverInfo.kind, hoveredElement, e.clientX, e.clientY);
+  }
+
+  function normalizeDisplayText(text: string): string {
+    return text.replace(/\s+/g, " ").trim();
+  }
+
+  function enterEditMode(kind: "sentence" | "paragraph", el: Element, clickX?: number, clickY?: number) {
+    const refAttr = kind === "sentence" ? SENTENCE_REF_ATTR : PARAGRAPH_REF_ATTR;
+    const hashAttr = kind === "sentence" ? SENTENCE_HASH_ATTR : PARAGRAPH_HASH_ATTR;
+    const ref = el.getAttribute(refAttr);
+    const hash = el.getAttribute(hashAttr);
+    if (!ref || !hash) return;
+
+    editingKind = kind;
+    editingRef = ref;
+    editingHash = hash;
+    editingElement = el;
+    editingOriginalText = normalizeDisplayText(el.textContent ?? "");
+    editingOriginalHTML = el.innerHTML;
+    editingOriginalSentences =
+      kind === "paragraph"
+        ? (currentLocated.find((p) => p.ref === ref)?.sentences.map((s) => ({
+            ref: s.ref,
+            hash: s.hash,
+            text: normalizeDisplayText(s.element.textContent ?? ""),
+          })) ?? [])
+        : [];
+    updateEditingToolbarRect();
+    // Drops el's own orange "changed" outline (if it already had one from a
+    // prior edit) now that editingElement excludes it there too — otherwise
+    // it'd stack with the red "editing" outline below.
+    updateChangedHighlights();
+    // hoverPathD/hoverKind are left exactly as they were (see the
+    // editingRef freeze in processContentHover) — the highlight around
+    // what's being edited is meant to stay put, not disappear.
+
+    const htmlEl = el as HTMLElement;
+    htmlEl.contentEditable = "true";
+    htmlEl.spellcheck = false;
+    htmlEl.addEventListener("blur", handleEditBlur);
+    htmlEl.addEventListener("keydown", handleEditKeydown);
+    htmlEl.addEventListener("input", handleEditInput);
+
+    // No tick() needed here — htmlEl is a real, already-rendered DOM node
+    // (not something Svelte still has to mount), so toggling
+    // contentEditable and focusing it can both happen synchronously.
+    htmlEl.focus();
+    // Places the caret exactly where the click landed (like a word
+    // processor) instead of wherever contenteditable's focus() default
+    // would put it. caretRangeFromPoint is WebKit's own API — this is a
+    // WebKitGTK webview — so it's reliably available here even though
+    // it's non-standard elsewhere.
+    if (clickX !== undefined && clickY !== undefined) {
+      const doc = htmlEl.ownerDocument as Document & {
+        caretRangeFromPoint?: (x: number, y: number) => Range | null;
+      };
+      const range = doc.caretRangeFromPoint?.(clickX, clickY);
+      if (range) {
+        const sel = doc.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      }
+    }
+  }
+
+  // Positions the floating Delete/Cancel toolbar just above the edited
+  // text's own first line, using that line's own rect directly (not
+  // boundingRect's merged box, which would snap to the column's left edge
+  // for any text wrapping past one line) — called again on every input so
+  // the toolbar tracks a paragraph that grows/shrinks across lines as it's
+  // edited.
+  function updateEditingToolbarRect() {
+    if (!editingElement) {
+      editingRect = undefined;
+      return;
+    }
+    editingRect = lineRects(editingElement)[0];
+  }
+
+  function handleEditInput() {
+    updateEditingToolbarRect();
+    // The outline (hoverPathD) was frozen in place at the shape it had when
+    // editing started (see processContentHover's editingRef guard) — without
+    // this it stays at that stale size/position as the text reflows while
+    // typing, drifting away from the text it's supposed to be outlining.
+    if (editingKind && editingElement) setHover(editingKind, editingElement);
+  }
+
+  function endEditMode() {
+    if (editingElement) {
+      const htmlEl = editingElement as HTMLElement;
+      htmlEl.contentEditable = "false";
+      htmlEl.removeEventListener("blur", handleEditBlur);
+      htmlEl.removeEventListener("keydown", handleEditKeydown);
+      htmlEl.removeEventListener("input", handleEditInput);
+    }
+    editingKind = undefined;
+    editingRef = "";
+    editingHash = "";
+    editingElement = undefined;
+    editingOriginalText = "";
+    editingOriginalHTML = "";
+    editingRect = undefined;
+    // The frozen highlight (see processContentHover) only needs an explicit
+    // clear on the cancel path — a successful edit reloads the chapter
+    // wholesale right after this, which clears it as part of that anyway.
+    // The next real mousemove re-establishes it fresh regardless.
+    clearHover();
+    // Restores the element's own orange "changed" outline, now that
+    // editingElement no longer excludes it — matters on the cancel path,
+    // where the element can still carry data-bookmod-changed from an
+    // earlier edit; a successful confirm reloads the chapter right after
+    // this anyway, which recomputes it fresh regardless.
+    updateChangedHighlights();
+  }
+
+  function cancelEdit() {
+    // Editing the real element directly means an abandoned edit has to be
+    // reverted explicitly — there's no separate overlay copy that can just
+    // be thrown away, the on-screen text *is* the live DOM content. Restored
+    // via innerHTML, not textContent: textContent would collapse the
+    // element down to one plain text node, destroying any sentence <span>s
+    // (and their own data-bookmod-changed tags from an earlier edit) nested
+    // inside it.
+    if (editingElement) editingElement.innerHTML = editingOriginalHTML;
+    endEditMode();
+  }
+
+  function handleEditBlur() {
+    void confirmEdit();
+  }
+
+  async function confirmEdit() {
+    if (!editingKind || !editingRef || !draftMod || !draftModPath || !editingElement) {
+      endEditMode();
+      return;
+    }
+    const original = editingOriginalText;
+    const next = normalizeDisplayText(editingElement.textContent ?? "");
+    if (next === original) {
+      endEditMode();
+      return;
+    }
+
+    let newChanges: BookModChange[];
+    if (editingKind === "paragraph" && next.length > 0) {
+      // A whole-paragraph *rewrite* has to come in as discrete sentence-
+      // level ops (a paragraph-level ref only supports whole-paragraph
+      // deletion — see apply.ts) — reconcileParagraphEdit diffs the
+      // paragraph's own sentence list against the rewritten text to work
+      // out which sentences actually changed.
+      newChanges = reconcileParagraphEdit(editingOriginalSentences, next);
+      if (newChanges.length === 0) {
+        // The diff found nothing to express as a change (e.g. the only
+        // difference was something reconcileParagraphEdit can't anchor,
+        // like text inserted before the very first sentence) — nothing to
+        // save, same as the next === original case above.
+        endEditMode();
+        return;
+      }
+    } else {
+      // Sentence edit, or a whole-paragraph deletion (content: null) —
+      // both are already a single ref/content pair, no reconciliation
+      // needed.
+      newChanges = [{ ref: editingRef, hash: editingHash, content: next.length > 0 ? next : null }];
+    }
+
+    const touchedRefs = new Set(newChanges.map((c) => c.ref));
+    const changes = draftMod.changes.filter((c) => !touchedRefs.has(c.ref));
+    changes.push(...newChanges);
+    const updatedMod: BookMod = { ...draftMod, changes };
+
+    draftMod = updatedMod;
+    // Matched by meta.id, not by object identity (`===`): draftMod and
+    // activeMods are both $state, and Svelte 5's reactivity proxies objects
+    // as they're assigned into a $state container — draftMod's own proxy
+    // and the (separately proxied) copy of the same mod living inside
+    // activeMods are not guaranteed to be reference-equal even though they
+    // started life as the same object. A `===` match here silently found
+    // nothing, so activeMods never actually picked up the edit — the next
+    // chapter reload re-applied the *old* mod, which looked like the edit
+    // had reverted even though it both typed and saved correctly.
+    activeMods = activeMods.map((m) => (m.meta.id === updatedMod.meta.id ? updatedMod : m));
+    const savePath = draftModPath;
+
+    // Ends editing (and un-freezes hover tracking — see processContentHover)
+    // synchronously, before any await below runs — otherwise a click landing
+    // while the save/reload is still in flight would see the stale frozen
+    // hoverInfo/hoveredElement from the edit that just finished and
+    // immediately re-enter edit mode on it.
+    endEditMode();
+
+    try {
+      await writeTextFile(savePath, JSON.stringify(updatedMod, null, 2));
+    } catch (e) {
+      modStatus = `Failed to save mod: ${e instanceof Error ? e.message : String(e)}`;
+    }
+
+    // Forces a fresh re-apply of activeMods against the current chapter so
+    // the edit shows immediately.
+    currentSpineIndex = -1;
+    await goToChapter(currentChapterIndex);
+  }
+
+  function handleEditKeydown(e: KeyboardEvent) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      cancelEdit();
+    } else if (e.key === "Enter" && !e.shiftKey) {
+      // Confirms for both sentence and paragraph edits — a plain line break
+      // inside a paragraph would really mean "split this into a new
+      // paragraph" (a "+k" paragraph insert), not a soft wrap within it, so
+      // there's no sense in which Enter should just insert text here.
+      e.preventDefault();
+      (editingElement as HTMLElement)?.blur();
+    }
+    // Shift+Enter: left as the browser's default line-break insertion for
+    // now — earmarked as the future trigger for that actual paragraph
+    // split, not yet built.
   }
 
   function pageStep(): number {
@@ -883,6 +1194,7 @@
       .map((c, i) => ({ chapterIndex: i, spineIndex: c.spineIndex, anchorId: c.anchorId }))
       .filter((c) => c.spineIndex === entry.spineIndex);
     const located = locateChapter(contentEl, boundaries);
+    currentLocated = located;
     const sentenceCount = located.reduce((n, p) => n + p.sentences.length, 0);
     const chapterCounts = new Map<string, number>();
     for (const p of located) {
@@ -926,11 +1238,20 @@
     activeMods = loaded;
   }
 
-  async function openBookForReading(bytes: Uint8Array, startChapter?: number, mods?: StoredMod[]) {
+  async function openBookForReading(
+    bytes: Uint8Array,
+    startChapter?: number,
+    mods?: StoredMod[],
+    extraMods?: BookMod[],
+  ) {
     book?.destroy();
     activeMods = [];
     modStatus = "";
     if (mods && mods.length > 0) await loadStoredMods(mods);
+    // Already-in-memory mods (currently just a draft being authored — see
+    // createMod/editMod) layered on top of whatever the book's own saved
+    // mod list loaded above, rather than replacing it.
+    if (extraMods && extraMods.length > 0) activeMods = [...activeMods, ...extraMods];
 
     book = ePub(bytes.buffer as ArrayBuffer);
     await book.ready;
@@ -1020,6 +1341,88 @@
     }
   }
 
+  // "Create Mod": prompts for a save location up front (the filename chosen
+  // there becomes the mod's id/name — no separate naming step) and writes
+  // an empty .bookmod immediately, so a real file exists on disk before a
+  // single change has been made. Stays on the library page — it lands in
+  // the book's mod list (same as loadModFile's result) rather than jumping
+  // straight into authoring it; see editMod for actually opening it to edit.
+  async function createMod(entry: BookEntry) {
+    error = "";
+    const slug =
+      entry.title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "mod";
+    const path = await save({
+      title: "Save new mod as",
+      defaultPath: `${slug}.bookmod`,
+      filters: [{ name: "BookMod", extensions: ["bookmod"] }],
+    });
+    if (!path) return;
+
+    const fileName = (path.split(/[/\\]/).pop() ?? "mod").replace(/\.bookmod$/i, "");
+    const mod: BookMod = {
+      schema: "1.0",
+      splitter: "1.0",
+      meta: { id: fileName, name: fileName },
+      target: { title: entry.title, author: entry.author || undefined },
+      changes: [],
+    };
+
+    try {
+      await writeTextFile(path, JSON.stringify(mod, null, 2));
+    } catch (e) {
+      error = `Failed to create mod file: ${e instanceof Error ? e.message : String(e)}`;
+      return;
+    }
+
+    await attachModToBook(entry, path, mod.meta.name);
+  }
+
+  // The mod list's pencil/edit button: opens `entry` in author mode with
+  // `stored` as the actively-editable draft. The book's *other* saved mods
+  // (if any) still load normally via loadStoredMods, same as "Read" — only
+  // `stored` itself is excluded from that pass and loaded as the draft
+  // instead, so it isn't read from disk twice into two separate copies.
+  async function editMod(entry: BookEntry, stored: StoredMod) {
+    error = "";
+    let mod: BookMod;
+    try {
+      const bytes = await readFile(stored.path);
+      mod = JSON.parse(new TextDecoder().decode(bytes)) as BookMod;
+      if (!mod.meta?.id || !Array.isArray(mod.changes)) {
+        error = "That mod file doesn't look valid anymore — missing meta.id or changes.";
+        return;
+      }
+    } catch (e) {
+      error = `Failed to open mod file: ${e instanceof Error ? e.message : String(e)}`;
+      return;
+    }
+
+    draftMod = mod;
+    draftModPath = stored.path;
+    authorMode = true;
+    showModViz = true;
+
+    missingBook = undefined;
+    loading = true;
+    try {
+      const bytes = await readFile(entry.filePath);
+      currentBook = entry;
+      const otherMods = (entry.mods ?? []).filter((m) => m.path !== stored.path);
+      await openBookForReading(bytes, entry.lastChapterIndex, otherMods, [mod]);
+    } catch {
+      error = `Couldn't open "${entry.title}" — the file may have been moved or deleted:\n${entry.filePath}`;
+      missingBook = entry;
+      authorMode = false;
+      draftMod = undefined;
+      draftModPath = undefined;
+    } finally {
+      loading = false;
+    }
+  }
+
   async function relocateBook(entry: BookEntry) {
     const path = await open({
       multiple: false,
@@ -1036,6 +1439,15 @@
 
   async function backToLibrary() {
     const returningToId = currentBook?.id;
+    cancelEdit();
+    // Nothing to attach here anymore — a mod being authored is already in
+    // entry.mods by construction (createMod adds it there before editMod
+    // ever opens it), and every edit was already persisted to disk as it
+    // was made (see confirmEdit).
+    authorMode = false;
+    draftMod = undefined;
+    draftModPath = undefined;
+
     book?.destroy();
     book = undefined;
     currentBook = undefined;
@@ -1098,6 +1510,10 @@
 
   function handleKeydown(e: KeyboardEvent) {
     if (view !== "reader") return;
+    // Actively editing (see enterEditMode) — arrow keys move the text
+    // cursor, not the page; handleEditKeydown (bound directly on the
+    // edited element) owns Escape/Enter for that case instead.
+    if (editingElement) return;
     if (e.key === "Escape") {
       if (showToc || showSettings) closeOverlays();
       return;
@@ -1187,13 +1603,24 @@
           <div class="details-mods">
             <div class="details-mods-header">
               <span>Mods</span>
-              <button onclick={() => addModToBook(selectedBook!)}>+ Add Mod</button>
+              <div class="details-mods-actions">
+                <button onclick={() => loadModFile(selectedBook!)}>Load Mod</button>
+                <button onclick={() => createMod(selectedBook!)}>Create Mod</button>
+              </div>
             </div>
             {#if selectedBook.mods && selectedBook.mods.length > 0}
               <ul class="mod-list">
                 {#each selectedBook.mods as mod (mod.path)}
                   <li>
                     <span class="mod-name">{mod.name}</span>
+                    <button
+                      class="mod-edit"
+                      onclick={() => editMod(selectedBook!, mod)}
+                      aria-label={`Edit ${mod.name}`}
+                      disabled={loading}
+                    >
+                      &#9998;
+                    </button>
                     <button
                       class="mod-remove"
                       onclick={() => removeModFromBook(selectedBook!, mod.path)}
@@ -1222,14 +1649,17 @@
         Contents
       </button>
       <span class="meta">{title}{author ? ` — ${author}` : ""}</span>
+      {#if authorMode}
+        <span class="author-badge">Authoring: {draftMod?.meta.name}</span>
+      {/if}
       <button
-        class:active={debugMode}
+        class:active={showModViz}
         onclick={() => {
-          debugMode = !debugMode;
+          showModViz = !showModViz;
           updateChangedHighlights();
         }}
       >
-        Debug
+        Mod View
       </button>
       <button class:active={showSettings} onclick={() => (showSettings = !showSettings)}>
         Aa
@@ -1242,12 +1672,21 @@
   {/if}
 
   <div class="reader-body" class:hidden={view !== "reader"}>
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <!-- Mouse-hover-driven by nature (same as the existing mousemove/
+         mouseleave handlers above): what a click edits depends entirely on
+         which sentence/paragraph the mouse was already hovering (showModViz/
+         processContentHover), so there's no independent keyboard equivalent
+         to wire up here — a keyboard user would have no way to pick a
+         target in the first place. -->
     <div
       class="viewer-frame"
       role="document"
       bind:this={viewerFrameEl}
       onmousemove={handleContentMouseMove}
       onmouseleave={handleContentMouseLeave}
+      onclick={handleContentClick}
     >
       <div class="viewer" bind:this={contentEl}></div>
     </div>
@@ -1264,8 +1703,28 @@
           d={hoverPathD}
           class:sentence={hoverKind === "sentence"}
           class:paragraph={hoverKind === "paragraph"}
+          class:editing={!!editingElement}
         />
       </svg>
+    {/if}
+
+    {#if editingRect}
+      <div
+        class="edit-toolbar"
+        style:top={`${editingRect.top - 36}px`}
+        style:left={`${editingRect.left}px`}
+      >
+        <button
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => {
+            if (editingElement) editingElement.textContent = "";
+            void confirmEdit();
+          }}
+        >
+          Delete
+        </button>
+        <button onmousedown={(e) => e.preventDefault()} onclick={cancelEdit}>Cancel</button>
+      </div>
     {/if}
 
     {#if view === "reader"}
@@ -1407,6 +1866,16 @@
     font-size: var(--text-sm);
   }
 
+  .author-badge {
+    flex-shrink: 0;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: #f97316;
+    border: 1px solid #f97316;
+    border-radius: var(--radius-sm);
+    padding: var(--space-1) var(--space-2);
+  }
+
   .error {
     color: var(--color-error);
     padding: var(--space-2) var(--space-4);
@@ -1542,6 +2011,16 @@
     color: var(--color-text-muted);
   }
 
+  .details-mods-actions {
+    display: flex;
+    gap: var(--space-1);
+  }
+
+  .details-mods-actions button {
+    font-size: var(--text-sm);
+    padding: var(--space-1) var(--space-2);
+  }
+
   .mod-list {
     list-style: none;
     margin: 0;
@@ -1562,12 +2041,15 @@
   }
 
   .mod-name {
+    flex: 1;
+    min-width: 0;
     font-size: var(--text-sm);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
+  .mod-edit,
   .mod-remove {
     flex-shrink: 0;
     width: 18px;
@@ -1577,7 +2059,13 @@
     justify-content: center;
     padding: 0;
     line-height: 1;
+    font-size: 0.7rem;
     border-radius: 50%;
+  }
+
+  .mod-edit:hover {
+    border-color: var(--color-accent);
+    color: var(--color-accent-text);
   }
 
   .mod-remove:hover {
@@ -1761,6 +2249,14 @@
     line-height: 1.6;
   }
 
+  /* An actively-edited sentence/paragraph (see enterEditMode) is made
+     contenteditable in place — this strips the browser's own focus ring
+     and caret-color override so it reads as plain text, not a form field. */
+  .viewer :global([contenteditable="true"]) {
+    outline: none;
+    caret-color: currentColor;
+  }
+
   .viewer :global(a) {
     color: var(--chapter-link, var(--color-accent));
   }
@@ -1869,10 +2365,35 @@
     stroke-width: 1.5;
   }
 
+  /* Actively editing (see enterEditMode) — overrides sentence/paragraph's
+     own fill/stroke above: no background wash once you're in the text, a
+     red outline instead, so "hovering" and "modifying" read as visually
+     distinct states. */
+  .hover-overlay path.editing {
+    fill: none;
+    stroke: #ef4444;
+    stroke-width: 1.5;
+  }
+
   .hover-overlay path.changed {
     fill: rgba(249, 115, 22, 0.3);
     stroke: #f97316;
     stroke-width: 1.5;
+  }
+
+  /* Floats above the edited text (which is now contenteditable in place —
+     see enterEditMode) to offer Delete/Cancel without any chrome around
+     the text itself. */
+  .edit-toolbar {
+    position: fixed;
+    display: flex;
+    gap: var(--space-2);
+  }
+
+  .edit-toolbar button {
+    font-size: var(--text-sm);
+    padding: var(--space-1) var(--space-2);
+    box-shadow: var(--shadow-panel);
   }
 
   /* Edge-hover page controls: faint at rest so they don't compete with the

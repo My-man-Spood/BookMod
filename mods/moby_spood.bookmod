@@ -1,0 +1,34 @@
+{
+  "schema": "1.0",
+  "splitter": "1.0",
+  "meta": {
+    "id": "moby_spood",
+    "name": "moby_spood"
+  },
+  "target": {
+    "title": "Moby Dick; Or, The Whale",
+    "author": "Herman Melville"
+  },
+  "changes": [
+    {
+      "ref": "5:2:1",
+      "hash": "58b12e98",
+      "content": "Call me Ishmael.Some years ago—never mind how long precisely, dumbass—Being so broke i could cry, and nothing particular to interest me on shore, I thought I would sail about a little and see the watery part of the world."
+    },
+    {
+      "ref": "5:2:2",
+      "hash": "000ad12c",
+      "content": null
+    },
+    {
+      "ref": "5:2:4",
+      "hash": "591700c5",
+      "content": "Whenever I find myself growing grim about the mouth; whenever it is a damp, drizzly November in my soul; Whenever i'm bringing up the rear of every funeral I meet; and especially whenever my hypos get such an upper hand of me, that it requires a strong moral principle to prevent me from deliberately stepping into the street, and methodically knocking people’s hats off—then, I account it high time to get to sea as soon as I can.This is my substitute for shooting myself in the head right then and there."
+    },
+    {
+      "ref": "5:2:5",
+      "hash": "58c23251",
+      "content": null
+    }
+  ]
+}
