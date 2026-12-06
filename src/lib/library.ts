@@ -1,5 +1,13 @@
 import { Store } from "@tauri-apps/plugin-store";
 
+// A mod attached to a book in the library — a reference to the .bookmod
+// file on disk (re-read each time the book is opened), the same way
+// BookEntry.filePath itself references the EPUB rather than embedding it.
+export interface StoredMod {
+  path: string;
+  name: string;
+}
+
 export interface BookEntry {
   id: string;
   title: string;
@@ -8,6 +16,7 @@ export interface BookEntry {
   coverDataUrl?: string;
   lastChapterIndex?: number;
   importedAt: string;
+  mods?: StoredMod[];
 }
 
 const STORE_PATH = "library.json";

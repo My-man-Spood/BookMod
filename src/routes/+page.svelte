@@ -24,6 +24,7 @@
     removeBook,
     blobUrlToDataUrl,
     type BookEntry,
+    type StoredMod,
   } from "$lib/library";
   import TocList from "$lib/TocList.svelte";
   import {
@@ -76,6 +77,10 @@
   let settings = $state<ReaderSettings>(DEFAULT_SETTINGS);
   let showSettings = $state(false);
   let missingBook = $state<BookEntry | undefined>(undefined);
+  // The book shown in the library's details panel — set by clicking a tile,
+  // distinct from currentBook (the one actually open for reading). Clicking
+  // a tile no longer opens it directly; "Read" in the details panel does.
+  let selectedBook = $state<BookEntry | undefined>(undefined);
   // The book's own table-of-contents granularity, not the spine's — see
   // flattenToc in chapterLoader.ts. "Chapter" everywhere below (progress
   // bar, navigation, currentChapterIndex) means an index into this list, not
@@ -223,7 +228,10 @@
             .join("; ")})`;
   }
 
-  async function loadMod() {
+  // Attaches a .bookmod file to a library entry persistently (library.ts's
+  // BookEntry.mods) — loaded automatically on every future "Read" via
+  // openBookForReading/loadStoredMods, no per-session re-loading needed.
+  async function addModToBook(entry: BookEntry) {
     const path = await open({
       multiple: false,
       filters: [{ name: "BookMod", extensions: ["bookmod", "json"] }],
@@ -232,27 +240,27 @@
 
     try {
       const bytes = await readFile(path);
-      const text = new TextDecoder().decode(bytes);
-      const mod = JSON.parse(text) as BookMod;
+      const mod = JSON.parse(new TextDecoder().decode(bytes)) as BookMod;
       if (!mod.meta?.id || !Array.isArray(mod.changes)) {
-        modStatus = "That file doesn't look like a valid .bookmod (missing meta.id or changes).";
+        error = "That file doesn't look like a valid .bookmod (missing meta.id or changes).";
         return;
       }
-      if (mod.target?.title && title && mod.target.title !== title) {
-        modStatus = `Note: this mod targets "${mod.target.title}", not the open book — loading anyway.`;
-      }
-      activeMods = [...activeMods, mod];
-
-      // Force the current chapter to reload from scratch so the newly
-      // loaded mod's changes take effect immediately, without the user
-      // having to navigate away and back. goToChapter otherwise skips
-      // reloading when the target spine index already matches the one
-      // that's currently showing.
-      currentSpineIndex = -1;
-      await goToChapter(currentChapterIndex);
+      const existing = entry.mods ?? [];
+      if (existing.some((m) => m.path === path)) return;
+      const mods = [...existing, { path, name: mod.meta.name || mod.meta.id }];
+      await updateBook(entry.id, { mods });
+      books = await listBooks();
+      selectedBook = books.find((b) => b.id === entry.id) ?? selectedBook;
     } catch (e) {
-      modStatus = `Failed to load mod: ${e instanceof Error ? e.message : String(e)}`;
+      error = `Failed to load mod: ${e instanceof Error ? e.message : String(e)}`;
     }
+  }
+
+  async function removeModFromBook(entry: BookEntry, path: string) {
+    const mods = (entry.mods ?? []).filter((m) => m.path !== path);
+    await updateBook(entry.id, { mods });
+    books = await listBooks();
+    selectedBook = books.find((b) => b.id === entry.id) ?? selectedBook;
   }
 
   interface Rect {
@@ -899,8 +907,30 @@
     }
   }
 
-  async function openBookForReading(bytes: Uint8Array, startChapter?: number) {
+  // Reads each stored mod's file fresh off disk (same reference-not-embed
+  // approach as the book's own filePath) and sets activeMods from them.
+  // Entries that fail to read/parse are skipped rather than blocking the
+  // rest of the book's mods, or the book itself, from loading.
+  async function loadStoredMods(mods: StoredMod[]): Promise<void> {
+    const loaded: BookMod[] = [];
+    for (const stored of mods) {
+      try {
+        const bytes = await readFile(stored.path);
+        const mod = JSON.parse(new TextDecoder().decode(bytes)) as BookMod;
+        if (mod.meta?.id && Array.isArray(mod.changes)) loaded.push(mod);
+      } catch {
+        // Skip a mod file that's gone missing or no longer parses — the
+        // book should still open with whatever mods did load.
+      }
+    }
+    activeMods = loaded;
+  }
+
+  async function openBookForReading(bytes: Uint8Array, startChapter?: number, mods?: StoredMod[]) {
     book?.destroy();
+    activeMods = [];
+    modStatus = "";
+    if (mods && mods.length > 0) await loadStoredMods(mods);
 
     book = ePub(bytes.buffer as ArrayBuffer);
     await book.ready;
@@ -981,7 +1011,7 @@
     try {
       const bytes = await readFile(entry.filePath);
       currentBook = entry;
-      await openBookForReading(bytes, entry.lastChapterIndex);
+      await openBookForReading(bytes, entry.lastChapterIndex, entry.mods);
     } catch {
       error = `Couldn't open "${entry.title}" — the file may have been moved or deleted:\n${entry.filePath}`;
       missingBook = entry;
@@ -1005,6 +1035,7 @@
   }
 
   async function backToLibrary() {
+    const returningToId = currentBook?.id;
     book?.destroy();
     book = undefined;
     currentBook = undefined;
@@ -1018,6 +1049,10 @@
     currentChapterIndex = 0;
     view = "library";
     books = await listBooks();
+    // Keep the details panel open on the book just read, refreshed from the
+    // reloaded list (lastChapterIndex, or anything changed via the details
+    // panel's own mod list while reading, may be stale on the old reference).
+    if (returningToId) selectedBook = books.find((b) => b.id === returningToId) ?? selectedBook;
   }
 
   async function deleteBook(entry: BookEntry, e: MouseEvent) {
@@ -1031,6 +1066,7 @@
     if (!ok) return;
     await removeBook(entry.id);
     books = await listBooks();
+    if (selectedBook?.id === entry.id) selectedBook = undefined;
   }
 
   function next() {
@@ -1100,28 +1136,79 @@
       </div>
     {/if}
 
-    <div class="library-grid">
-      {#each books as entry (entry.id)}
-        <div class="book-tile">
-          <button class="tile-open" onclick={() => openEntry(entry)}>
-            {#if entry.coverDataUrl}
-              <img src={entry.coverDataUrl} alt={entry.title} class="cover" />
-            {:else}
-              <div class="cover placeholder">{entry.title}</div>
-            {/if}
-            <span class="tile-title">{entry.title}</span>
-          </button>
-          <button
-            class="tile-delete"
-            onclick={(e) => deleteBook(entry, e)}
-            aria-label={`Remove ${entry.title} from library`}
-          >
+    <div class="library-body">
+      <div class="library-grid">
+        {#each books as entry (entry.id)}
+          <div class="book-tile">
+            <button
+              class="tile-open"
+              class:selected={selectedBook?.id === entry.id}
+              onclick={() => (selectedBook = selectedBook?.id === entry.id ? undefined : entry)}
+            >
+              {#if entry.coverDataUrl}
+                <img src={entry.coverDataUrl} alt={entry.title} class="cover" />
+              {:else}
+                <div class="cover placeholder">{entry.title}</div>
+              {/if}
+              <span class="tile-title">{entry.title}</span>
+            </button>
+            <button
+              class="tile-delete"
+              onclick={(e) => deleteBook(entry, e)}
+              aria-label={`Remove ${entry.title} from library`}
+            >
+              &times;
+            </button>
+          </div>
+        {/each}
+        {#if books.length === 0}
+          <p class="empty">No books yet — import an EPUB to get started.</p>
+        {/if}
+      </div>
+
+      {#if selectedBook}
+        <div class="book-details">
+          <button class="details-close" onclick={() => (selectedBook = undefined)} aria-label="Close details">
             &times;
           </button>
+          {#if selectedBook.coverDataUrl}
+            <img src={selectedBook.coverDataUrl} alt={selectedBook.title} class="details-cover" />
+          {:else}
+            <div class="details-cover placeholder">{selectedBook.title}</div>
+          {/if}
+          <h2 class="details-title">{selectedBook.title}</h2>
+          {#if selectedBook.author}
+            <p class="details-author">{selectedBook.author}</p>
+          {/if}
+          <button class="details-read" onclick={() => openEntry(selectedBook!)} disabled={loading}>
+            {loading ? "Opening..." : "Read"}
+          </button>
+
+          <div class="details-mods">
+            <div class="details-mods-header">
+              <span>Mods</span>
+              <button onclick={() => addModToBook(selectedBook!)}>+ Add Mod</button>
+            </div>
+            {#if selectedBook.mods && selectedBook.mods.length > 0}
+              <ul class="mod-list">
+                {#each selectedBook.mods as mod (mod.path)}
+                  <li>
+                    <span class="mod-name">{mod.name}</span>
+                    <button
+                      class="mod-remove"
+                      onclick={() => removeModFromBook(selectedBook!, mod.path)}
+                      aria-label={`Remove ${mod.name}`}
+                    >
+                      &times;
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {:else}
+              <p class="mod-empty">No mods added yet.</p>
+            {/if}
+          </div>
         </div>
-      {/each}
-      {#if books.length === 0}
-        <p class="empty">No books yet — import an EPUB to get started.</p>
       {/if}
     </div>
   {:else}
@@ -1135,7 +1222,6 @@
         Contents
       </button>
       <span class="meta">{title}{author ? ` — ${author}` : ""}</span>
-      <button onclick={loadMod}>Load Mod</button>
       <button
         class:active={debugMode}
         onclick={() => {
@@ -1345,8 +1431,15 @@
     padding: var(--space-4);
   }
 
+  .library-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+  }
+
   .library-grid {
     flex: 1;
+    min-width: 0;
     min-height: 0;
     overflow-y: auto;
     display: flex;
@@ -1354,6 +1447,148 @@
     align-content: start;
     gap: var(--space-5);
     padding: var(--space-5);
+  }
+
+  .tile-open.selected .cover {
+    box-shadow:
+      0 0 0 2px var(--color-accent),
+      var(--shadow-panel);
+  }
+
+  .book-details {
+    position: relative;
+    flex-shrink: 0;
+    width: 260px;
+    overflow-y: auto;
+    padding: var(--space-5);
+    border-left: 1px solid var(--color-border);
+    background: var(--color-surface);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .details-close {
+    position: absolute;
+    top: var(--space-3);
+    right: var(--space-3);
+    width: 24px;
+    height: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    line-height: 1;
+    font-size: 1rem;
+    border-radius: 50%;
+  }
+
+  .details-cover {
+    width: 160px;
+    height: 230px;
+    object-fit: cover;
+    border-radius: var(--radius-sm);
+    box-shadow: var(--shadow-panel);
+    background: var(--color-surface-raised);
+  }
+
+  .details-cover.placeholder {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--space-2);
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
+    text-align: center;
+  }
+
+  .details-title {
+    font-size: var(--text-base);
+    text-align: center;
+    margin: var(--space-2) 0 0;
+  }
+
+  .details-author {
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
+    text-align: center;
+    margin: 0;
+  }
+
+  .details-read {
+    width: 100%;
+    margin-top: var(--space-2);
+    font-weight: 600;
+  }
+
+  .details-mods {
+    width: 100%;
+    margin-top: var(--space-4);
+    padding-top: var(--space-4);
+    border-top: 1px solid var(--color-border);
+  }
+
+  .details-mods-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    margin-bottom: var(--space-2);
+  }
+
+  .details-mods-header span {
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
+  }
+
+  .mod-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .mod-list li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border-radius: var(--radius-sm);
+    background: var(--color-surface-raised);
+  }
+
+  .mod-name {
+    font-size: var(--text-sm);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mod-remove {
+    flex-shrink: 0;
+    width: 18px;
+    height: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    line-height: 1;
+    border-radius: 50%;
+  }
+
+  .mod-remove:hover {
+    border-color: var(--color-error);
+    color: var(--color-error);
+  }
+
+  .mod-empty {
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
+    margin: 0;
   }
 
   .book-tile {
