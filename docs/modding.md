@@ -33,9 +33,19 @@ Instead, mods anchor to **semantic position**: `chapter:paragraph:sentence`, e.g
 are always computed against the book's **pristine original text**, never against
 another mod's output (except for declared child mods — see "Mod composition").
 
-- **Chapter** = spine index (the book's ordered list of content files). Simple,
-  deterministic, always available. Risk: a different edition might split chapters
-  across files differently. Mitigated by hash verification below, not avoided outright.
+- **Chapter** = the book's own table-of-contents index, flattened depth-first (see
+  `flattenToc` in `chapterLoader.ts`) — not the spine's. Several real-world EPUBs
+  (Gutenberg conversions especially) pack multiple logical chapters into one spine
+  XHTML file, with the TOC pointing at anchor ids *inside* it rather than giving each
+  chapter its own file — confirmed on a Gutenberg Moby-Dick: 28 spine files, 135 TOC
+  entries. Anchoring to spine index would make a mod's chapter numbering an accident of
+  how one particular conversion happened to split its files, not the book's actual
+  chapter structure. The TOC is the more stable reference point across differently-
+  packaged editions of "the same book," since they still tend to agree on where
+  chapters start even when their underlying file layout doesn't match at all. Risk: a
+  genuinely different edition (a different translation, an abridgement, different
+  front matter) can still disagree. Mitigated by hash verification below, not avoided
+  outright.
 - **Paragraph** = ordered block-level text elements within a chapter, skipping empty/
   decorative ones.
 - **Sentence** = naive split on `.`/`!`/`?` plus a short abbreviation exception list

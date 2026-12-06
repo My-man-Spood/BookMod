@@ -14,7 +14,9 @@
     SENTENCE_HASH_ATTR,
     PARAGRAPH_REF_ATTR,
     PARAGRAPH_HASH_ATTR,
+    type ChapterBoundary,
   } from "$lib/mod/locate";
+  import { applyMods, CHANGED_ATTR, type BookMod, type ApplyResult } from "$lib/mod/apply";
   import {
     listBooks,
     addBook,
@@ -188,6 +190,70 @@
   let hoverPathD = $state("");
   let hoverKind = $state<"sentence" | "paragraph" | undefined>(undefined);
   let debugDiag = $state("");
+
+  // Loaded mods, applied in this order on every chapter (re)load — see
+  // applyActiveMods and $lib/mod/apply.ts. Session-only for this first
+  // pass: nothing persists a book's active mod list yet.
+  let activeMods = $state<BookMod[]>([]);
+  let modStatus = $state("");
+
+  function applyActiveMods(located: Parameters<typeof applyMods>[1]) {
+    if (activeMods.length === 0) {
+      modStatus = "";
+      return;
+    }
+    const results = applyMods(activeMods, located);
+    const applied = results.filter((r) => r.status === "applied").length;
+    // "not-found" is expected, silent noise here: most of a mod's changes
+    // target chapters other than whichever one just (re)loaded, since this
+    // runs on every chapter load, not just the ones a given mod touches.
+    // Only a hash mismatch or an op this engine can't do yet are genuine
+    // problems worth surfacing.
+    const problems = results.filter((r) => r.status === "hash-mismatch" || r.status === "unsupported");
+    if (applied === 0 && problems.length === 0) {
+      modStatus =
+        activeMods.length === 1 ? "Mod loaded — no changes for this chapter" : `${activeMods.length} mods loaded — no changes for this chapter`;
+      return;
+    }
+    modStatus =
+      problems.length === 0
+        ? `${applied} mod change${applied === 1 ? "" : "s"} applied`
+        : `${applied} applied, ${problems.length} problem${problems.length === 1 ? "" : "s"} (${problems
+            .map((r) => `${r.ref}: ${r.status}${r.detail ? ` — ${r.detail}` : ""}`)
+            .join("; ")})`;
+  }
+
+  async function loadMod() {
+    const path = await open({
+      multiple: false,
+      filters: [{ name: "BookMod", extensions: ["bookmod", "json"] }],
+    });
+    if (!path) return;
+
+    try {
+      const bytes = await readFile(path);
+      const text = new TextDecoder().decode(bytes);
+      const mod = JSON.parse(text) as BookMod;
+      if (!mod.meta?.id || !Array.isArray(mod.changes)) {
+        modStatus = "That file doesn't look like a valid .bookmod (missing meta.id or changes).";
+        return;
+      }
+      if (mod.target?.title && title && mod.target.title !== title) {
+        modStatus = `Note: this mod targets "${mod.target.title}", not the open book — loading anyway.`;
+      }
+      activeMods = [...activeMods, mod];
+
+      // Force the current chapter to reload from scratch so the newly
+      // loaded mod's changes take effect immediately, without the user
+      // having to navigate away and back. goToChapter otherwise skips
+      // reloading when the target spine index already matches the one
+      // that's currently showing.
+      currentSpineIndex = -1;
+      await goToChapter(currentChapterIndex);
+    } catch (e) {
+      modStatus = `Failed to load mod: ${e instanceof Error ? e.message : String(e)}`;
+    }
+  }
 
   interface Rect {
     top: number;
@@ -433,6 +499,31 @@
     hoverInfo = undefined;
     hoverKind = undefined;
     hoverPathD = "";
+  }
+
+  // Persistent (not hover-driven) highlight over every sentence a mod has
+  // touched — a replacement or an insertion — on the *current page only*,
+  // same shape language as sentence hover (see setHover) but always
+  // visible, in its own color, so a modded reader can tell at a glance which
+  // lines aren't the book's own original text. Debug-mode-only for now (see
+  // updateChangedHighlights) — this is still a tool for verifying the apply
+  // engine works, not a finished reading-mode feature. Recomputed on every
+  // page turn (see goToPageInChapter) since lineRects only returns rects
+  // that fall on whatever page is currently showing.
+  let changedPathD = $state("");
+
+  function updateChangedHighlights() {
+    if (!debugMode || !contentEl) {
+      changedPathD = "";
+      return;
+    }
+    const paths: string[] = [];
+    for (const el of contentEl.querySelectorAll(`[${CHANGED_ATTR}]`)) {
+      const rects = lineRects(el);
+      if (rects.length === 0) continue;
+      paths.push(roundedPolygonPath(staircasePoints(rects), HOVER_CORNER_RADIUS));
+    }
+    changedPathD = paths.join(" ");
   }
 
   // Line-height gaps between wrapped lines of the same paragraph aren't
@@ -698,6 +789,7 @@
     const clamped = Math.max(0, Math.min(totalPagesInChapter - 1, pageIndex));
     contentEl.style.transform = `translateX(-${clamped * pageStep()}px)`;
     currentPageInChapter = clamped;
+    updateChangedHighlights();
   }
 
   // Which page (within the currently loaded spine file) a flat chapter's own
@@ -766,11 +858,12 @@
     currentChapterIndex = clamped;
     currentSpineIndex = entry.spineIndex;
     applyTheme();
-    // The overlay's rects are plain viewport coordinates, not tied to any
+    // Both overlays' rects are plain viewport coordinates, not tied to any
     // element that gets wiped by the innerHTML replacement above — without
     // this, a stale highlight could keep floating over the new chapter's
-    // content until the next mousemove happens to update it.
+    // content until the next mousemove/page-turn happens to update it.
     clearHover();
+    changedPathD = "";
 
     // Column layout needs a layout pass before clientWidth/scrollWidth are
     // meaningful — tick() flushes Svelte's own updates, but the actual CSS
@@ -778,9 +871,22 @@
     await tick();
     await new Promise((resolve) => requestAnimationFrame(resolve));
 
-    const located = locateChapter(contentEl, clamped);
+    const boundaries: ChapterBoundary[] = flatChapters
+      .map((c, i) => ({ chapterIndex: i, spineIndex: c.spineIndex, anchorId: c.anchorId }))
+      .filter((c) => c.spineIndex === entry.spineIndex);
+    const located = locateChapter(contentEl, boundaries);
     const sentenceCount = located.reduce((n, p) => n + p.sentences.length, 0);
-    debugDiag = `chapter ${clamped}: ${located.length} paragraphs, ${sentenceCount} sentences located`;
+    const chapterCounts = new Map<string, number>();
+    for (const p of located) {
+      const ch = p.ref.split(":")[0];
+      chapterCounts.set(ch, (chapterCounts.get(ch) ?? 0) + 1);
+    }
+    const breakdown = Array.from(chapterCounts.entries())
+      .map(([ch, n]) => `${ch}:${n}p`)
+      .join(" ");
+    debugDiag = `chapter ${clamped}: ${located.length} paragraphs, ${sentenceCount} sentences located [${breakdown}]`;
+
+    applyActiveMods(located);
 
     const total = paginateChapter();
     const targetPage = opts?.toLastPage
@@ -1029,7 +1135,16 @@
         Contents
       </button>
       <span class="meta">{title}{author ? ` — ${author}` : ""}</span>
-      <button class:active={debugMode} onclick={() => (debugMode = !debugMode)}>Debug</button>
+      <button onclick={loadMod}>Load Mod</button>
+      <button
+        class:active={debugMode}
+        onclick={() => {
+          debugMode = !debugMode;
+          updateChangedHighlights();
+        }}
+      >
+        Debug
+      </button>
       <button class:active={showSettings} onclick={() => (showSettings = !showSettings)}>
         Aa
       </button>
@@ -1050,6 +1165,12 @@
     >
       <div class="viewer" bind:this={contentEl}></div>
     </div>
+
+    {#if changedPathD}
+      <svg class="hover-overlay">
+        <path d={changedPathD} class="changed" />
+      </svg>
+    {/if}
 
     {#if hoverPathD}
       <svg class="hover-overlay">
@@ -1157,6 +1278,9 @@
         </span>
         <span class="debug-ref">ref {hoverInfo.ref}</span>
         <span class="debug-hash">hash {hoverInfo.hash}</span>
+      {/if}
+      {#if modStatus}
+        <span class="debug-mod-status">{modStatus}</span>
       {/if}
       <span class="debug-diag">{debugDiag}</span>
     </div>
@@ -1510,6 +1634,12 @@
     stroke-width: 1.5;
   }
 
+  .hover-overlay path.changed {
+    fill: rgba(249, 115, 22, 0.3);
+    stroke: #f97316;
+    stroke-width: 1.5;
+  }
+
   /* Edge-hover page controls: faint at rest so they don't compete with the
      page, fading up to fully visible on hover rather than popping in/out. */
   .edge-nav {
@@ -1747,6 +1877,15 @@
     margin-left: auto;
     flex-shrink: 0;
     color: var(--color-text-muted);
+    font-size: 0.8em;
+  }
+
+  .debug-mod-status {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--color-accent-text);
     font-size: 0.8em;
   }
 </style>

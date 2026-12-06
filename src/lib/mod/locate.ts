@@ -23,7 +23,6 @@ export const SENTENCE_REF_ATTR = "data-bookmod-sentence-ref";
 export const SENTENCE_HASH_ATTR = "data-bookmod-sentence-hash";
 export const PARAGRAPH_REF_ATTR = "data-bookmod-paragraph-ref";
 export const PARAGRAPH_HASH_ATTR = "data-bookmod-paragraph-hash";
-const WRAPPED_MARKER = "data-bookmod-wrapped";
 
 export interface LocatedSentence {
   ref: string;
@@ -36,6 +35,16 @@ export interface LocatedParagraph {
   hash: string;
   element: Element;
   sentences: LocatedSentence[];
+}
+
+// One flat (TOC-level) chapter's starting point within a rendered spine
+// file's DOM — several flat chapters can share one file (see flattenToc in
+// chapterLoader.ts), each starting at its own anchor id except the first,
+// which starts at the file's own beginning (anchorId undefined). Must be in
+// ascending document order, matching the book's own playOrder.
+export interface ChapterBoundary {
+  chapterIndex: number;
+  anchorId?: string;
 }
 
 const ELEMENT_NODE = 1;
@@ -96,6 +105,48 @@ function buildRange(block: Element, start: number, end: number): Range | null {
   return range;
 }
 
+interface ResolvedBoundary {
+  chapterIndex: number;
+  anchorEl: Element | null;
+}
+
+function resolveBoundaries(root: Element, boundaries: ChapterBoundary[]): ResolvedBoundary[] {
+  return boundaries.map((b) => ({
+    chapterIndex: b.chapterIndex,
+    anchorEl: b.anchorId ? root.querySelector(`#${CSS.escape(b.anchorId)}`) : null,
+  }));
+}
+
+/**
+ * Which flat chapter `block` actually falls under, given a spine file's
+ * boundaries in ascending document order — the last boundary whose anchor
+ * precedes (or contains) `block`. A boundary with no anchor (always the
+ * first in the file, if present) applies unconditionally once reached, since
+ * "starts at the file's own beginning" has no element to compare positions
+ * against.
+ */
+function chapterIndexForBlock(block: Element, resolved: ResolvedBoundary[]): number {
+  let current = resolved[0]?.chapterIndex ?? 0;
+  for (const entry of resolved) {
+    if (!entry.anchorEl) {
+      current = entry.chapterIndex;
+      continue;
+    }
+    const position = entry.anchorEl.compareDocumentPosition(block);
+    // compareDocumentPosition's flags describe the *argument*'s (block's)
+    // position relative to the object it's called on (anchorEl) — so
+    // CONTAINED_BY here (not CONTAINS) is the one meaning "block is inside
+    // anchorEl", for an anchor id placed on a container wrapping several
+    // blocks rather than on a single heading element.
+    const anchorPrecedesBlock =
+      entry.anchorEl === block ||
+      (position & Node.DOCUMENT_POSITION_FOLLOWING) !== 0 ||
+      (position & Node.DOCUMENT_POSITION_CONTAINED_BY) !== 0;
+    if (anchorPrecedesBlock) current = entry.chapterIndex;
+  }
+  return current;
+}
+
 /**
  * If this chapter's content was already wrapped by a previous call on this
  * same root element, read the existing tags back out instead of wrapping
@@ -123,25 +174,33 @@ function readExisting(root: Element): LocatedParagraph[] {
 
 // Takes the chapter's actual content container (not the whole document) —
 // it's what gets replaced wholesale on every chapter change
-// (contentEl.innerHTML = ... in +page.svelte), so it's the right thing to
-// both search for already-wrapped elements under and to mark as wrapped.
-// Marking document.body instead (an earlier version of this did) is a real
-// bug, not a style choice: body is the whole app, never replaced, so after
-// the very first chapter the marker stays set forever — every later chapter
-// then takes the "already wrapped" shortcut and reads back stale elements
-// that belonged to a previous chapter and no longer exist, finding nothing,
-// which is exactly how hover-to-highlight silently stopped working on any
-// chapter after the first one visited in a session.
-export function locateChapter(root: Element, chapterRef: string | number): LocatedParagraph[] {
-  if (root.hasAttribute(WRAPPED_MARKER)) {
+// (contentEl.innerHTML = ... in +page.svelte). "Already wrapped" is
+// detected by directly checking for a tagged element inside root, not by a
+// marker attribute set on root itself: an attribute on root survives
+// root.innerHTML = ... (that only replaces *children*, never root's own
+// attributes), so a marker there stays set forever after the first chapter
+// — every later chapter then took the "already wrapped" shortcut and read
+// back nothing from its own fresh, not-yet-wrapped content. That was tried
+// twice (once marking document.body, once marking root directly) and both
+// have the identical flaw: the marked element's own attributes are never
+// what gets replaced. Checking for real tagged content side-steps the whole
+// class of bug — it's automatically false on fresh content and true once
+// this function has actually run on it.
+export function locateChapter(root: Element, boundaries: ChapterBoundary[]): LocatedParagraph[] {
+  if (root.querySelector(`[${PARAGRAPH_REF_ATTR}]`)) {
     return readExisting(root);
   }
 
+  const resolved = resolveBoundaries(root, boundaries);
   const blocks: Element[] = [];
   collectBlockElements(root, blocks);
 
   const located: LocatedParagraph[] = [];
   let pIndex = 0;
+  // Paragraph numbering is per-chapter (see docs/modding.md), so it has to
+  // reset back to 1 at the first block of each new flat chapter, not keep
+  // counting up across a whole shared spine file.
+  let activeChapterIndex: number | undefined;
 
   for (const block of blocks) {
     const runs = getTextRuns(block as unknown as MinimalNode);
@@ -149,8 +208,13 @@ export function locateChapter(root: Element, chapterRef: string | number): Locat
     const plainText = raw.replaceAll("\u0000", " ").replace(/\s+/g, " ").trim();
     if (!plainText.length) continue;
 
+    const chapterIndex = chapterIndexForBlock(block, resolved);
+    if (chapterIndex !== activeChapterIndex) {
+      activeChapterIndex = chapterIndex;
+      pIndex = 0;
+    }
     pIndex += 1;
-    const paragraphRef = `${chapterRef}:${pIndex}`;
+    const paragraphRef = `${chapterIndex}:${pIndex}`;
     const paragraphHash = hashText(plainText);
     block.setAttribute(PARAGRAPH_REF_ATTR, paragraphRef);
     block.setAttribute(PARAGRAPH_HASH_ATTR, paragraphHash);
@@ -194,6 +258,5 @@ export function locateChapter(root: Element, chapterRef: string | number): Locat
     });
   }
 
-  root.setAttribute(WRAPPED_MARKER, "");
   return located;
 }
