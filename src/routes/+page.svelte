@@ -7,7 +7,7 @@
   import ePub from "epubjs";
   import type Book from "epubjs/types/book";
   import type { NavItem } from "epubjs/types/navigation";
-  import { loadChapter } from "$lib/reader/chapterLoader";
+  import { loadChapter, getChapterLengths, flattenToc, type FlatChapter } from "$lib/reader/chapterLoader";
   import {
     locateChapter,
     SENTENCE_REF_ATTR,
@@ -74,8 +74,23 @@
   let settings = $state<ReaderSettings>(DEFAULT_SETTINGS);
   let showSettings = $state(false);
   let missingBook = $state<BookEntry | undefined>(undefined);
+  // The book's own table-of-contents granularity, not the spine's — see
+  // flattenToc in chapterLoader.ts. "Chapter" everywhere below (progress
+  // bar, navigation, currentChapterIndex) means an index into this list, not
+  // a spine index: several of these can share one underlying spine file.
+  let flatChapters = $state<FlatChapter[]>([]);
   let currentChapterIndex = $state(0);
   let totalChapters = $state(0);
+  // Which spine file is actually loaded into contentEl right now — tracked
+  // separately from currentChapterIndex because several flat chapters can
+  // share one spine file: navigating between them doesn't need (and
+  // shouldn't force) a reload. See goToChapter.
+  let currentSpineIndex = $state(-1);
+  // Each chapter's rendered text length, in characters — fetched once per
+  // book (see openBookForReading), used only to weight the progress bar's
+  // per-chapter segment widths. Empty until that fetch resolves; segments
+  // fall back to equal width via segmentFlexGrow below until then.
+  let chapterLengths = $state<number[]>([]);
   let currentPageInChapter = $state(0);
   let totalPagesInChapter = $state(1);
   let progress = $derived(
@@ -88,6 +103,77 @@
         }
       : undefined,
   );
+
+  // How full chapterIndex's own segment of the progress bar should be: fully
+  // lit for a chapter already read past, empty for one not reached yet, and
+  // for the current chapter specifically, its own page-fraction — the one
+  // segment that visibly moves as you turn pages, same as the old single
+  // bar used to.
+  function segmentFill(chapterIndex: number): number {
+    if (chapterIndex < currentChapterIndex) return 1;
+    if (chapterIndex > currentChapterIndex) return 0;
+    return (currentPageInChapter + 1) / totalPagesInChapter;
+  }
+
+  // A segment's relative width — proportional to its chapter's own text
+  // length (relative to the book's longest chapter), with a floor so a very
+  // short chapter (a half-page interlude, front/back matter) never shrinks
+  // to an invisible sliver next to a 40-page one. Falls back to equal
+  // weight for every chapter until chapterLengths has loaded.
+  const MIN_SEGMENT_WEIGHT_FRACTION = 0.15;
+  function segmentFlexGrow(chapterIndex: number): number {
+    const length = chapterLengths[chapterIndex];
+    if (length === undefined || chapterLengths.length === 0) return 1;
+    const maxLength = Math.max(...chapterLengths, 1);
+    return Math.max(length / maxLength, MIN_SEGMENT_WEIGHT_FRACTION);
+  }
+
+  // "chapter": a single bar for just the current chapter's own progress
+  // (the default) — page X of this chapter's own page count. "book": one
+  // segment per chapter, showing the whole book's completion at a glance,
+  // with an estimated overall page/percent in the label — the segmented
+  // shape is what actually represents "book progress" visually (each
+  // segment is a chapter's own fill, read together as one bar), so that's
+  // the pairing that reads correctly, even though it's the one with more
+  // moving parts. Click the bar or its label to switch.
+  let progressView = $state<"chapter" | "book">("chapter");
+  function toggleProgressView() {
+    progressView = progressView === "chapter" ? "book" : "chapter";
+  }
+
+  // Overall book progress, weighted by each chapter's own text length (the
+  // same weighting segmentFlexGrow uses for segment widths) rather than
+  // just currentChapterIndex / totalChapters — otherwise a handful of pages
+  // into a 400-page chapter would count the same as finishing a 2-page one.
+  // Falls back to 0 until chapterLengths has loaded.
+  let overallProgress = $derived.by(() => {
+    if (chapterLengths.length === 0) return 0;
+    const totalLength = chapterLengths.reduce((a, b) => a + b, 0);
+    if (totalLength === 0) return 0;
+    let readLength = 0;
+    for (let i = 0; i < chapterLengths.length; i++) {
+      readLength += chapterLengths[i] * segmentFill(i);
+    }
+    return readLength / totalLength;
+  });
+
+  // An estimated "page X of Y" across the whole book, for the book view's
+  // label — there's no real overall page count available (pagination is
+  // per-chapter and font-size-dependent, never computed for every chapter
+  // up front), so this scales the current chapter's own known
+  // pages-per-character density across the book's total character count.
+  // An estimate, not an exact count — consistent with overallProgress itself
+  // already being a text-length-based approximation, not a true page count.
+  let overallPageEstimate = $derived.by(() => {
+    const currentLength = chapterLengths[currentChapterIndex];
+    if (!currentLength) return undefined;
+    const totalLength = chapterLengths.reduce((a, b) => a + b, 0);
+    if (totalLength === 0) return undefined;
+    const pagesPerChar = totalPagesInChapter / currentLength;
+    const totalPages = Math.max(1, Math.round(totalLength * pagesPerChar));
+    const currentPage = Math.max(1, Math.round(overallProgress * totalPages));
+    return { currentPage, totalPages };
+  });
   let debugMode = $state(false);
   let hoverInfo = $state<{ kind: "sentence" | "paragraph"; ref: string; hash: string } | undefined>(
     undefined,
@@ -146,14 +232,13 @@
     const bounds = viewerFrameEl.getBoundingClientRect();
     const lineHeight = resolvedLineHeight(el);
     const rects: Rect[] = [];
-    // A Range over the element's own content, not el.getClientRects()
-    // itself: sentence wrappers are display: inline-block (needed so
-    // break-inside: avoid actually applies — see the CSS rule — but an
-    // inline-block element is an atomic box from the outside, so
-    // Element.getClientRects() on it collapses to a single bounding rect
-    // even when its own text wraps across several lines internally. A Range
-    // reflects the underlying text layout directly, independent of what
-    // element it's wrapped in, so it still yields one rect per actual line.
+    // A Range over the element's own content, not el.getClientRects() itself:
+    // for a paragraph, which is block-level, Element.getClientRects()
+    // collapses to a single rect for the whole block rather than one per
+    // visual line — a Range reflects the actual text layout instead, so it
+    // still yields one rect per line regardless of whether el is a block
+    // (paragraph) or inline (sentence span). See mergeSameLineRects below for
+    // a separate WebKitGTK quirk this surfaces on paragraphs specifically.
     const range = el.ownerDocument.createRange();
     range.selectNodeContents(el);
     for (const r of range.getClientRects()) {
@@ -174,7 +259,36 @@
       const top = r.height < lineHeight ? centerY - lineHeight / 2 : r.top;
       rects.push({ left: r.left - HOVER_H_PAD, width: r.width + HOVER_H_PAD * 2, top, height });
     }
-    return rects;
+    return mergeSameLineRects(rects);
+  }
+
+  // This WebKitGTK build's Range.getClientRects() reports a separate
+  // fragment every time the range crosses a sibling element boundary, even
+  // when both fragments sit on the exact same visual line — confirmed via a
+  // paragraph hover screenshot showing one disconnected box per sentence,
+  // gaps and all, despite the sentences themselves wrapping and flowing
+  // together normally on screen. A single sentence's own Range never crosses
+  // an element boundary (just text inside one span), which is why sentence
+  // hover never showed this — it only surfaces once a Range spans several
+  // sibling spans, i.e. paragraph hover. Rects already share the same
+  // (line-height-expanded) top/height when they're really on one line, so
+  // grouping by vertical overlap and widening to the group's full horizontal
+  // extent recombines them.
+  function mergeSameLineRects(rects: Rect[]): Rect[] {
+    const sorted = [...rects].sort((a, b) => a.top - b.top || a.left - b.left);
+    const merged: Rect[] = [];
+    for (const r of sorted) {
+      const centerY = r.top + r.height / 2;
+      const last = merged[merged.length - 1];
+      if (last && centerY >= last.top && centerY <= last.top + last.height) {
+        const right = Math.max(last.left + last.width, r.left + r.width);
+        last.left = Math.min(last.left, r.left);
+        last.width = right - last.left;
+      } else {
+        merged.push({ ...r });
+      }
+    }
+    return merged;
   }
 
   // Traces a "staircase" polygon around a stack of rects (right edge going
@@ -247,9 +361,13 @@
   });
 
   function applyTheme() {
-    if (!contentEl) return;
+    if (!contentEl || !viewerFrameEl) return;
     const colors = THEME_COLORS[settings.theme];
-    contentEl.style.setProperty("--chapter-bg", colors.background);
+    // --chapter-bg goes on viewerFrameEl (not contentEl): .viewer-frame is
+    // what actually paints the background now — see its CSS rule for why.
+    // contentEl is still inside viewerFrameEl, so it inherits this var fine
+    // for anything else that might read it.
+    viewerFrameEl.style.setProperty("--chapter-bg", colors.background);
     contentEl.style.setProperty("--chapter-color", colors.color);
     contentEl.style.setProperty("--chapter-link", colors.link);
     contentEl.style.setProperty("--chapter-font-size", `${settings.fontSize}%`);
@@ -286,12 +404,29 @@
   // that chapters render directly into this document.
   const HOVER_CORNER_RADIUS = 6;
 
+  // Collapses a stack of per-line rects down to one rect spanning their full
+  // extent — their widest line's left/right edges, not the page's — and the
+  // full vertical range from the first line's top to the last line's bottom.
+  // Used for paragraph hover specifically, so its box reads as a block at a
+  // glance, distinct from sentence hover's staircase shape (which still
+  // follows each line's own ragged edge).
+  function boundingRect(rects: Rect[]): Rect[] {
+    if (rects.length === 0) return [];
+    const left = Math.min(...rects.map((r) => r.left));
+    const right = Math.max(...rects.map((r) => r.left + r.width));
+    const top = Math.min(...rects.map((r) => r.top));
+    const bottom = Math.max(...rects.map((r) => r.top + r.height));
+    return [{ left, width: right - left, top, height: bottom - top }];
+  }
+
   function setHover(kind: "sentence" | "paragraph", el: Element) {
     const refAttr = kind === "sentence" ? SENTENCE_REF_ATTR : PARAGRAPH_REF_ATTR;
     const hashAttr = kind === "sentence" ? SENTENCE_HASH_ATTR : PARAGRAPH_HASH_ATTR;
     hoverInfo = { kind, ref: el.getAttribute(refAttr)!, hash: el.getAttribute(hashAttr)! };
     hoverKind = kind;
-    hoverPathD = roundedPolygonPath(staircasePoints(lineRects(el)), HOVER_CORNER_RADIUS);
+    const rects = lineRects(el);
+    const shapeRects = kind === "paragraph" ? boundingRect(rects) : rects;
+    hoverPathD = roundedPolygonPath(staircasePoints(shapeRects), HOVER_CORNER_RADIUS);
   }
 
   function clearHover() {
@@ -321,10 +456,6 @@
     let best: Element | null = null;
     let bestDist = Infinity;
     for (const sentenceEl of paraEl.querySelectorAll(`[${SENTENCE_REF_ATTR}]`)) {
-      // Range, not sentenceEl.getClientRects() directly — sentence wrappers
-      // are display: inline-block (see the CSS rule), an atomic box from
-      // the outside, so the element's own rects collapse to one big
-      // bounding box instead of one per actual line.
       const range = sentenceEl.ownerDocument.createRange();
       range.selectNodeContents(sentenceEl);
       for (const rect of range.getClientRects()) {
@@ -410,8 +541,20 @@
     // paragraph can fragment across a page/column boundary, and checking
     // each actual line/fragment box avoids a stale union rect leaking into
     // the wrong page's margin.
+    // Every paragraph in the whole chapter is checked here, not just the
+    // current page's — translateX only shifts X, so an earlier (or later)
+    // page's paragraph can easily share this exact Y range off-screen, and
+    // since it's checked in document order, it would win over the actual
+    // on-screen one every time it comes first. Confirmed as the cause of
+    // paragraph hover being reliable on page 1 (nothing precedes it to
+    // wrongly match first) but increasingly broken on page 2+ (more
+    // off-screen candidates ahead of the real one in document order). An X
+    // bounds check, exactly like lineRects' cross-page filtering, is needed
+    // here too.
     for (const candidate of contentEl.querySelectorAll(`[${PARAGRAPH_REF_ATTR}]`)) {
       for (const rect of candidate.getClientRects()) {
+        const centerX = rect.left + rect.width / 2;
+        if (centerX < viewerRect.left || centerX > viewerRect.right) continue;
         if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
           setHover("paragraph", candidate);
           return;
@@ -557,13 +700,71 @@
     currentPageInChapter = clamped;
   }
 
+  // Which page (within the currently loaded spine file) a flat chapter's own
+  // anchor element falls on — found by comparing its rendered position
+  // against contentEl's own, not by resetting any transform first: whatever
+  // transform contentEl currently carries (left over from whichever page was
+  // showing before) shifts both rects by the exact same amount, so the
+  // difference between them stays correct regardless. Returns undefined for
+  // a chapter with no anchor (its own entry pointed at the start of a spine
+  // file, not partway into one) — page 0 is already correct for that case.
+  function pageIndexForAnchor(anchorId: string | undefined): number | undefined {
+    if (!anchorId || !contentEl) return undefined;
+    let el: Element | null;
+    try {
+      el = contentEl.querySelector(`#${CSS.escape(anchorId)}`);
+    } catch {
+      return undefined;
+    }
+    if (!el) return undefined;
+    const contentRect = contentEl.getBoundingClientRect();
+    const elRect = el.getBoundingClientRect();
+    return Math.max(0, Math.floor((elRect.left - contentRect.left) / pageStep()));
+  }
+
+  // "Last page of this chapter" for backward (prev()) navigation across a
+  // chapter boundary — turning a page backward should land on the last page
+  // of whatever came before, not jump all the way back to its first page.
+  // When another flat chapter follows this one in the same spine file, that
+  // means the page just before *its* anchor, not the whole file's last page
+  // (several chapters can share one file — the file's own last page is only
+  // the right answer for whichever chapter is actually last in it).
+  function lastPageForFlatChapter(flatIndex: number, totalPages: number): number {
+    const entry = flatChapters[flatIndex];
+    const next = flatChapters[flatIndex + 1];
+    if (entry && next && next.spineIndex === entry.spineIndex) {
+      const nextPage = pageIndexForAnchor(next.anchorId);
+      if (nextPage !== undefined) return Math.max(0, nextPage - 1);
+    }
+    return Math.max(0, totalPages - 1);
+  }
+
   async function goToChapter(index: number, opts?: { toLastPage?: boolean }) {
     if (!book || !contentEl) return;
     const clamped = Math.max(0, Math.min(totalChapters - 1, index));
+    const entry = flatChapters[clamped];
+    if (!entry) return;
 
-    const chapter = await loadChapter(book, clamped);
+    // Several flat chapters can share one spine file (see flattenToc) — if
+    // the one we're already showing is it, there's real content to jump
+    // within already, no reload/re-wrap/re-paginate needed at all.
+    if (entry.spineIndex === currentSpineIndex) {
+      currentChapterIndex = clamped;
+      clearHover();
+      const targetPage = opts?.toLastPage
+        ? lastPageForFlatChapter(clamped, totalPagesInChapter)
+        : (pageIndexForAnchor(entry.anchorId) ?? 0);
+      goToPageInChapter(targetPage);
+      if (currentBook) {
+        void updateBook(currentBook.id, { lastChapterIndex: clamped });
+      }
+      return;
+    }
+
+    const chapter = await loadChapter(book, entry.spineIndex);
     contentEl.innerHTML = chapter.bodyHtml;
     currentChapterIndex = clamped;
+    currentSpineIndex = entry.spineIndex;
     applyTheme();
     // The overlay's rects are plain viewport coordinates, not tied to any
     // element that gets wiped by the innerHTML replacement above — without
@@ -582,7 +783,10 @@
     debugDiag = `chapter ${clamped}: ${located.length} paragraphs, ${sentenceCount} sentences located`;
 
     const total = paginateChapter();
-    goToPageInChapter(opts?.toLastPage ? total - 1 : 0);
+    const targetPage = opts?.toLastPage
+      ? lastPageForFlatChapter(clamped, total)
+      : (pageIndexForAnchor(entry.anchorId) ?? 0);
+    goToPageInChapter(targetPage);
 
     if (currentBook) {
       void updateBook(currentBook.id, { lastChapterIndex: clamped });
@@ -607,9 +811,16 @@
 
     const navigation = await book.loaded.navigation;
     toc = navigation.toc;
-
-    const spineItems = await book.loaded.spine;
-    totalChapters = spineItems.length;
+    flatChapters = flattenToc(navigation.toc, book);
+    totalChapters = flatChapters.length;
+    currentSpineIndex = -1;
+    chapterLengths = [];
+    // Fire-and-forget: the progress bar just falls back to equal-width
+    // segments (see segmentFlexGrow) until this resolves, rather than
+    // blocking the reader opening on measuring every chapter up front.
+    void getChapterLengths(book, flatChapters).then((lengths) => {
+      chapterLengths = lengths;
+    });
 
     view = "reader";
     await tick();
@@ -692,9 +903,12 @@
     book = undefined;
     currentBook = undefined;
     toc = [];
+    flatChapters = [];
     showToc = false;
     showSettings = false;
     totalChapters = 0;
+    currentSpineIndex = -1;
+    chapterLengths = [];
     currentChapterIndex = 0;
     view = "library";
     books = await listBooks();
@@ -730,8 +944,8 @@
   }
 
   function goToTocItem(href: string) {
-    const section = book?.spine.get(href);
-    if (section) void goToChapter(section.index);
+    const flatIndex = flatChapters.findIndex((c) => c.href === href);
+    if (flatIndex >= 0) void goToChapter(flatIndex);
     showToc = false;
   }
 
@@ -857,18 +1071,41 @@
     {/if}
 
     {#if view === "reader" && progress}
-      <div class="progress-bar">
-        <div class="progress-track">
-          <div
-            class="progress-fill"
-            style:width={`${(progress.page / progress.totalPages) * 100}%`}
-          ></div>
-        </div>
+      <button
+        class="progress-bar"
+        onclick={toggleProgressView}
+        aria-label={progressView === "chapter" ? "Show overall book progress" : "Show per-chapter progress"}
+      >
+        {#if progressView === "chapter"}
+          <div class="progress-track progress-track-single">
+            <div class="progress-fill" style:width={`${segmentFill(currentChapterIndex) * 100}%`}></div>
+          </div>
+        {:else}
+          <div class="progress-track">
+            {#each Array.from({ length: progress.totalChapters }) as _, i (i)}
+              <div
+                class="progress-segment"
+                class:current={i === currentChapterIndex}
+                style:flex-grow={segmentFlexGrow(i)}
+              >
+                <div class="progress-fill" style:width={`${segmentFill(i) * 100}%`}></div>
+              </div>
+            {/each}
+          </div>
+        {/if}
         <span class="progress-label">
-          Chapter {progress.chapter} of {progress.totalChapters}
-          &middot; page {progress.page} of {progress.totalPages}
+          {#if progressView === "chapter"}
+            Chapter {progress.chapter} of {progress.totalChapters}
+            &middot; page {progress.page} of {progress.totalPages}
+          {:else}
+            Chapter {progress.chapter} of {progress.totalChapters}
+            {#if overallPageEstimate}
+              &middot; page {overallPageEstimate.currentPage} of {overallPageEstimate.totalPages}
+            {/if}
+            &middot; {Math.round(overallProgress * 100)}%
+          {/if}
         </span>
-      </div>
+      </button>
     {/if}
 
     {#if showToc || showSettings}
@@ -1105,20 +1342,41 @@
      content actually is — no amount of padding/spacer trickery on the
      content made scrollWidth account for it correctly. A transform has no
      "max scrollable width" concept to get clamped against, so it sidesteps
-     the whole bug rather than trying to out-guess it. */
+     the whole bug rather than trying to out-guess it.
+     Deliberately no will-change: transform on .viewer below, despite it
+     being transformed on every page turn — adding it forced pages other
+     than the first into a GPU compositing path that rendered washed-out and
+     nearly unreadable (text and background both darkened toward each
+     other). This app already runs with WEBKIT_DISABLE_COMPOSITING_MODE=1
+     (see docs/architecture.md) because this WebKitGTK build's GPU
+     compositing is unreliable; will-change is a hint toward exactly the
+     kind of layer promotion that setting is there to avoid. */
   .viewer-frame {
     width: 100%;
     height: 100%;
     overflow: hidden;
     box-sizing: border-box;
     position: relative;
+    /* Background lives here, not on .viewer: .viewer is what gets
+       translateX'd to turn pages, and this WebKitGTK build only paints a
+       multicol element's own background-color within its first generated
+       column when that element's overflow is visible (needed so transform
+       can reveal the later columns at all — see .viewer below) — later
+       pages showed through to whatever was behind the app instead of the
+       chapter's theme, confirmed via screenshots in two different themes.
+       .viewer-frame never transforms and is exactly the size of one page,
+       so painting the theme background here instead sidesteps the bug
+       entirely: it's always there, full size, regardless of which page
+       .viewer's content is currently scrolled to. */
+    background: var(--chapter-bg, var(--color-bg));
   }
 
   .viewer {
     width: 100%;
     height: 100%;
     box-sizing: border-box;
-    will-change: transform;
+    /* No background here — see .viewer-frame below for why it lives there
+       instead. */
     /* One column = one page, sized to the container's own content-box width
        (see updatePageMetrics in the script) so "turning a page" is just
        translateX jumping by one container-width. The horizontal padding here
@@ -1139,7 +1397,6 @@
        "balanced" into a second, mostly-empty page instead of just spilling
        into it as normal sequential overflow. */
     column-fill: auto;
-    background: var(--chapter-bg, var(--color-bg));
     color: var(--chapter-color, var(--color-text));
     font-size: var(--chapter-font-size, 100%);
     line-height: 1.6;
@@ -1289,6 +1546,12 @@
   }
 
   .progress-bar {
+    /* This is a <button> now (clicking anywhere on it, bar or label, toggles
+       the view — not just the bar itself), reset back to a plain layout
+       box: all: unset first, then the actual layout re-stated after it, so
+       those specific properties win back over the reset for this one rule. */
+    all: unset;
+    cursor: pointer;
     position: absolute;
     left: 0;
     right: 0;
@@ -1298,15 +1561,43 @@
     align-items: center;
     gap: var(--space-1);
     padding: var(--space-2) 0 var(--space-1);
-    pointer-events: none;
   }
 
   .progress-track {
+    display: flex;
+    align-items: center;
     width: min(320px, 60%);
     height: 2px;
+    gap: 2px;
+  }
+
+  .progress-track-single {
+    /* No height override here: .progress-track's own base rule already
+       gives it a definite 2px (not a percentage), which .progress-segment's
+       height: 100% can resolve against directly in segmented mode. Setting
+       height: 100% here instead had nothing definite to resolve against
+       (the button/flex container around it has auto height, not a fixed
+       one), collapsing this track to zero height — an invisible bar. */
     border-radius: var(--radius-sm);
     background: var(--color-border);
     overflow: hidden;
+  }
+
+  .progress-segment {
+    flex: 1 1 0;
+    min-width: 1px;
+    height: 100%;
+    border-radius: var(--radius-sm);
+    background: var(--color-border);
+    overflow: hidden;
+    /* The current chapter's segment is the only one that isn't simply fully
+       lit or fully dark — taller so it's easy to spot which one is
+       "in progress" among a long row of otherwise-identical segments. */
+    transition: height var(--duration-base) var(--ease-snappy);
+  }
+
+  .progress-segment.current {
+    height: 4px;
   }
 
   .progress-fill {

@@ -14,6 +14,7 @@
 // run in the app's own document would be a real risk, not just noise.
 
 import type Book from "epubjs/types/book";
+import type { NavItem } from "epubjs/types/navigation";
 
 export interface LoadedChapter {
   index: number;
@@ -229,4 +230,114 @@ export async function loadChapter(book: Book, index: number): Promise<LoadedChap
     href: section.href,
     bodyHtml: parsed.body?.innerHTML ?? "",
   };
+}
+
+// A navigable unit at the book's own table-of-contents granularity, not the
+// spine's — some EPUBs (Gutenberg's especially) pack several chapters into
+// one spine XHTML file, with the TOC pointing at anchor ids *inside* it
+// rather than giving each chapter its own file (confirmed on Moby-Dick: 28
+// spine files, 135 TOC entries). Treating a spine item as "one chapter"
+// everywhere, as this reader originally did, undercounts chapters for any
+// book structured this way. href keeps the original "file.html#anchor"
+// form from the TOC; spineIndex/anchorId are split out of it for direct use.
+export interface FlatChapter {
+  label: string;
+  href: string;
+  spineIndex: number;
+  anchorId?: string;
+}
+
+// Flattens navigation.toc's nested tree into one ordered list, in the same
+// depth-first order as the book's own playOrder (confirmed on Moby-Dick's
+// toc.ncx: a parent entry like "ETYMOLOGY." and its own nested sub-entry are
+// each a distinct navPoint with their own anchor, not just a label/sub-label
+// pair — so both need their own place in the list, in that same order).
+// Entries whose href doesn't resolve to a real spine item are dropped rather
+// than left dangling, since nothing downstream (page lookup, length
+// measurement) has anywhere to point them at.
+export function flattenToc(items: NavItem[], book: Book): FlatChapter[] {
+  const flat: FlatChapter[] = [];
+  const walk = (list: NavItem[]) => {
+    for (const item of list) {
+      const section = book.spine.get(item.href);
+      if (section) {
+        const hashIndex = item.href.indexOf("#");
+        const anchorId = hashIndex >= 0 ? item.href.slice(hashIndex + 1) : undefined;
+        flat.push({ label: item.label, href: item.href, spineIndex: section.index, anchorId });
+      }
+      if (item.subitems && item.subitems.length > 0) walk(item.subitems);
+    }
+  };
+  walk(items);
+  return flat;
+}
+
+// Cheap, text-length-only measurement of every chapter in the book — used to
+// weight the progress bar's per-chapter segment widths by how much a chapter
+// actually contains, rather than giving every chapter equal width regardless
+// of a 2-page chapter sitting next to a 40-page one. Operates on flat
+// chapters (TOC granularity), not spine items: several chapters can share
+// one spine file, so each entry's length is the text between its own anchor
+// and the next entry's (or the rest of the file, for the last entry in it) —
+// a Range spanning that gap, read back as plain text, measures exactly that
+// without needing to walk text nodes by hand. Spine files are still only
+// rendered once each (grouping by spineIndex) regardless of how many
+// chapters share one.
+export async function getChapterLengths(book: Book, chapters: FlatChapter[]): Promise<number[]> {
+  const bySpine = new Map<number, number[]>();
+  chapters.forEach((chapter, i) => {
+    const indices = bySpine.get(chapter.spineIndex) ?? [];
+    indices.push(i);
+    bySpine.set(chapter.spineIndex, indices);
+  });
+
+  const lengths = new Array<number>(chapters.length).fill(0);
+
+  // Each spine file measured independently, errors and all: Promise.all
+  // would let one file's render() throw (a cover/title page's markup is
+  // often the oddest in the whole book — bare <svg>, no real body text)
+  // sink every other file's already-successful measurements along with it.
+  await Promise.all(
+    Array.from(bySpine.entries()).map(async ([spineIndex, chapterIndices]) => {
+      try {
+        const section = book.spine.get(spineIndex);
+        if (!section) return;
+        const xhtml: string = await section.render(book.load.bind(book));
+        const parsed = new DOMParser().parseFromString(xhtml, "text/html");
+        const body = parsed.body;
+        if (!body) return;
+
+        // chapterIndices is in ascending flat-chapter order (built by
+        // iterating `chapters` in order above), which is also document
+        // order — a book's own TOC playOrder has to agree with where its
+        // anchors actually sit, or the TOC wouldn't make sense.
+        for (let i = 0; i < chapterIndices.length; i++) {
+          const chapterIdx = chapterIndices[i];
+          const anchorId = chapters[chapterIdx].anchorId;
+          const startEl = anchorId ? body.querySelector(`#${CSS.escape(anchorId)}`) : null;
+
+          const range = parsed.createRange();
+          if (startEl) {
+            range.setStartBefore(startEl);
+          } else {
+            range.setStart(body, 0);
+          }
+
+          const nextAnchorId = chapters[chapterIndices[i + 1]]?.anchorId;
+          const endEl = nextAnchorId ? body.querySelector(`#${CSS.escape(nextAnchorId)}`) : null;
+          if (endEl) {
+            range.setEndBefore(endEl);
+          } else {
+            range.setEnd(body, body.childNodes.length);
+          }
+
+          lengths[chapterIdx] = range.toString().length;
+        }
+      } catch {
+        // Leave this spine file's chapters at their 0 default.
+      }
+    }),
+  );
+
+  return lengths;
 }

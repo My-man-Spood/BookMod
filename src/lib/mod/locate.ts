@@ -39,7 +39,7 @@ export interface LocatedParagraph {
 }
 
 const ELEMENT_NODE = 1;
-const BLOCK_TAGS = new Set(["p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "li"]);
+const BLOCK_TAGS = new Set(["p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "li", "pre"]);
 
 function collectBlockElements(node: Node, out: Element[]): void {
   for (let i = 0; i < node.childNodes.length; i++) {

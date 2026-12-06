@@ -45,6 +45,7 @@ const BLOCK_TAGS = new Set([
   "h6",
   "blockquote",
   "li",
+  "pre",
 ]);
 
 // A short, known exception list — not meant to be exhaustive. Anything missed just
