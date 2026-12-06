@@ -1,8 +1,11 @@
 # BookMod Mod System — Design
 
-Status: **design only, nothing implemented yet.** v1 of the app is reader-only (see
-`architecture.md`). This document captures the mod authoring/reading design arrived at
-before any of it is built, so the reasoning survives past the conversation that
+Status: **mostly implemented.** The anchoring scheme, the `.bookmod` format, the
+application engine, in-place authoring (click-to-edit, paragraph reconciliation), and
+character renaming (including its Characters panel UI) are all built — see each
+section below for where. What's still deferred is called out explicitly in its own
+section, and in "Deferred / not designed yet" at the end. This document captures the
+reasoning the implementation followed, so it survives past the conversations that
 produced it.
 
 ## Constraints that shape everything below
@@ -124,8 +127,12 @@ Plain JSON. Example:
   "characters": [
     {
       "id": "ron",
-      "replacement": "Alex",
-      "aliases": ["Ron", "Ronald", "Won-Won", "Weaselby", "Weatherby"]
+      "aliases": [
+        { "original": "Ron Weasley", "replacement": "Alex Forester" },
+        { "original": "Ron", "replacement": "Alex" },
+        { "original": "Won-Won", "replacement": "Wonny" }
+      ],
+      "excludedRefs": []
     }
   ],
   "changes": [
@@ -149,7 +156,16 @@ Plain JSON. Example:
   each individual change is.
 - **`characters`** is pure find/replace, applied at render time, with no anchoring at
   all — it matches text wherever it occurs, so it's inherently robust to edition
-  differences. See "Character renaming" below for how it actually displays.
+  differences. Each alias carries its *own* replacement (not one shared replacement
+  for the whole character) — "Ron" → "Alex" and "Won-Won" → "Wonny" are independent
+  pairs, not two spellings of the same substitution; the first alias is conventionally
+  the character's full name, but that's a UI convention, not a separate field.
+  `excludedRefs` (`${sentenceRef}:${aliasOriginal}` strings) is the disambiguation
+  escape hatch for an alias that collides across characters (e.g. a bare "Barty
+  Crouch" matching both Sr. and Jr.) — each entry excludes every match of that one
+  alias within that one sentence from this character's rename, rather than attempting
+  real entity disambiguation. See "Character renaming" below for how it actually
+  displays.
 - **`changes`** is the anchored diff described above.
 - **`requires`** (see "Mod composition") names a parent mod this one is built on top of.
 
@@ -160,19 +176,42 @@ render ourselves, rather than markup we trust, isn't optional.
 
 ## Character renaming: a display-time overlay, never baked into source
 
-Renaming is designed the same way the reader already handles light/dark/sepia themes —
-a transform applied at render time, never mutating the underlying text. The book's own
-source text always keeps the character's real name, at every layer, forever. The app
-is meant to actively discourage authoring a rename by hand-editing text — character
-renames belong in the dedicated character list, not as ad-hoc find/replace changes.
+Renaming is designed (and built, as of the Characters panel) the same way the reader
+already handles light/dark/sepia themes — a transform applied at render time, never
+mutating the underlying text. The book's own source text always keeps the character's
+real name, at every layer, forever. The app actively discourages authoring a rename by
+hand-editing text — character renames belong in the dedicated character list
+(`src/lib/CharacterPanel.svelte`, a right-side panel with a character list and an
+add/edit detail view, author mode only), not as ad-hoc find/replace changes.
 
-Planned UX (not designed in detail yet): when a renamed character's name would appear
-on the page, show the replacement with a visible cue that it's a substitution (not
-specified yet — something like a subtle underline or hover-reveal of the original
-name). This keeps a reader from being confused by why "Weaselby" means "Ron" without
-requiring them to have memorized every alias, and the same visual language for "this
-is a mod-applied change, not original text" could extend to other change types later
-(an inserted sentence, a replaced line) — worth keeping in mind, not building yet.
+Applied as a pass over every sentence span in `goToChapter`, after structural changes
+(`$lib/mod/rename.ts`'s `applyCharacterRenames`) — a matched run is wrapped in its own
+`[data-bookmod-renamed]` span carrying the original text as an attribute, both so
+`enterEditMode` can show (and let the user edit) the real name instead of the
+substitution for as long as that sentence/paragraph is being edited
+(`revertRenameDisplay`, undone again once editing ends), and so the UI below can read
+it back without re-deriving it. Matching is word-boundary-aware (won't match "Ron"
+inside "Ronald") and longest-alias-first (so "Ron Weasley" wins over the bare "Ron"
+alias of the same character, when both would otherwise match the same text).
+
+The replacement always shows — renaming isn't gated by Mod View, unlike every other
+mod-applied change — but the visible cue that it *is* a substitution (bold, accent
+color, dotted underline) only shows with Mod View on, same gating as the orange
+"changed" sentence highlight. Hovering a renamed name shows a tooltip
+(`original → replacement`) regardless of Mod View, with a link back to that
+character's entry in the Characters panel (author mode only) — built generically
+enough that a later pass could show the same tooltip for *any* known character's name,
+renamed or not, as a quick way to jump to their profile.
+
+The Characters panel's "appearances" list (`$lib/mod/bookIndex.ts`'s
+`scanBookForAliases`) answers "where does this character show up" by rendering every
+chapter's section headlessly (never attached to the visible document) and reusing
+`locateChapter` against it, same sentence-splitting the live reader uses — scanned
+lazily per character (not up front for the whole book) and cached for the session.
+Each hit is clickable, jumping the reader to that chapter/page and briefly flashing
+the sentence-hover outline. Each hit also carries its own exclude toggle, writing into
+that character's `excludedRefs` — the practical answer to the Sr./Jr.-style
+disambiguation edge case mentioned above.
 
 ## Mod composition: siblings vs. children
 
@@ -209,9 +248,11 @@ this consistent with the "renames are never in the source text" rule above:
 
 ## Deferred / not designed yet
 
-- The application engine itself: resolve ref → verify hash → splice/substitute,
-  against a loaded `book` (epub.js) object. Not built.
-- Sibling-collision UI (the per-collision override toggle).
+- Sibling-collision UI (the per-collision override toggle) — `applyMods`
+  (`$lib/mod/apply.ts`) applies mods in list order with no collision *detection*; two
+  mods touching the same ref both get hash-verified independently and "last in the
+  list wins" falls out of that ordering for free, but there's no UI surfacing that a
+  collision happened at all, let alone a way to flip which one wins or view both.
 - Author-side tooling: a richer authoring project format (likely SQLite — scene lists,
   character-appearance tracking, draft state, anything else useful mid-authoring) that
   an "export mod" action flattens down into the `.bookmod` shape above. The export

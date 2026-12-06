@@ -17,8 +17,18 @@
     type ChapterBoundary,
     type LocatedParagraph,
   } from "$lib/mod/locate";
-  import { applyMods, CHANGED_ATTR, type BookMod, type BookModChange, type ApplyResult } from "$lib/mod/apply";
+  import {
+    applyMods,
+    CHANGED_ATTR,
+    type BookMod,
+    type BookModChange,
+    type BookModCharacter,
+    type ApplyResult,
+  } from "$lib/mod/apply";
   import { reconcileParagraphEdit, type OriginalSentence } from "$lib/mod/reconcile";
+  import { applyCharacterRenames, revertRenameDisplay, RENAME_ATTR, RENAME_ORIGINAL_ATTR, RENAME_CHAR_ATTR } from "$lib/mod/rename";
+  import { scanBookForAliases, type AliasAppearance } from "$lib/mod/bookIndex";
+  import CharacterPanel from "$lib/CharacterPanel.svelte";
   import {
     listBooks,
     addBook,
@@ -78,6 +88,14 @@
   let showToc = $state(false);
   let settings = $state<ReaderSettings>(DEFAULT_SETTINGS);
   let showSettings = $state(false);
+  // Right-side panel for managing a draft mod's characters (author mode
+  // only — see CharacterPanel.svelte). Same show/hide + scrim pattern as
+  // showToc/showSettings, just anchored to the opposite edge.
+  let showCharacters = $state(false);
+  // Set when opening the panel via the rename tooltip's "Open in
+  // Characters" link — tells CharacterPanel which character to jump
+  // straight into the detail view for, instead of showing the list.
+  let characterPanelTarget = $state<string | undefined>(undefined);
   let missingBook = $state<BookEntry | undefined>(undefined);
   // The book shown in the library's details panel — set by clicking a tile,
   // distinct from currentBook (the one actually open for reading). Clicking
@@ -207,6 +225,15 @@
   let hoverKind = $state<"sentence" | "paragraph" | undefined>(undefined);
   let debugDiag = $state("");
 
+  // Hover tooltip over a renamed character's name (see applyCharacterRenames)
+  // — works regardless of showModViz/authorMode, since it's informational
+  // for any reader, not an authoring tool. Tracked separately from
+  // hoverInfo/hoverPathD above (the sentence/paragraph author-mode hover),
+  // which is gated on showModViz and serves a different purpose.
+  let renameTooltip = $state<
+    { original: string; replacement: string; charId: string; rect: Rect } | undefined
+  >(undefined);
+
   // Loaded mods, applied in this order on every chapter (re)load — see
   // applyActiveMods and $lib/mod/apply.ts. Session-only for this first
   // pass: nothing persists a book's active mod list yet.
@@ -260,6 +287,12 @@
   // sentence list without re-running locateChapter, which would just read
   // the same tags back anyway (see locateChapter's "already wrapped" path).
   let currentLocated: LocatedParagraph[] = [];
+
+  // Every active mod's characters, flattened — renaming always applies
+  // (unlike structural changes, it's never shown/hidden by Mod View; only
+  // its visual cue is — see goToChapter/applyCharacterRenames below), so
+  // there's no per-mod distinction worth keeping past this point.
+  let activeCharacters = $derived(activeMods.flatMap((m) => m.characters ?? []));
 
   function applyActiveMods(located: Parameters<typeof applyMods>[1]) {
     if (activeMods.length === 0) {
@@ -670,8 +703,59 @@
     mouseMoveScheduled = true;
     requestAnimationFrame(() => {
       mouseMoveScheduled = false;
-      if (pendingMouseEvent) processContentHover(pendingMouseEvent);
+      if (pendingMouseEvent) {
+        processContentHover(pendingMouseEvent);
+        processRenameHover(pendingMouseEvent);
+      }
     });
+  }
+
+  // The rename tooltip (see renameTooltip above) is independent of
+  // showModViz/authorMode — it's useful to any reader wondering why a name
+  // changed, not just while authoring — so it's a separate check from
+  // processContentHover's showModViz-gated sentence/paragraph hover, run on
+  // the same rAF-scheduled mousemove rather than a second listener.
+  // The tooltip floats *above* the renamed word's own line (see the
+  // .rename-tooltip CSS), so reaching its "Open in Characters" link means
+  // moving the mouse through a dead zone that's still over the viewer-frame
+  // but over neither the span nor the tooltip. Clearing renameTooltip the
+  // instant the span is left (as processContentHover does for its own
+  // sentence/paragraph hover) would remove the tooltip — and the link with
+  // it — before the cursor ever gets there. A short grace delay, canceled
+  // by either re-entering the span or actually reaching the tooltip (see
+  // its onmouseenter in the template), covers that transit without the
+  // tooltip ever being stuck open indefinitely once truly left (see
+  // onmouseleave there too, which clears it immediately).
+  let tooltipClearTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function processRenameHover(e: MouseEvent) {
+    if (editingRef) return;
+    const target = e.target as Element | null;
+    const span = target?.closest(`[${RENAME_ATTR}]`);
+    if (!span) {
+      if (!tooltipClearTimer) {
+        tooltipClearTimer = setTimeout(() => {
+          renameTooltip = undefined;
+          tooltipClearTimer = undefined;
+        }, 400);
+      }
+      return;
+    }
+    if (tooltipClearTimer) {
+      clearTimeout(tooltipClearTimer);
+      tooltipClearTimer = undefined;
+    }
+    const rects = lineRects(span);
+    if (rects.length === 0) {
+      renameTooltip = undefined;
+      return;
+    }
+    renameTooltip = {
+      original: span.getAttribute(RENAME_ORIGINAL_ATTR) ?? "",
+      replacement: span.textContent ?? "",
+      charId: span.getAttribute(RENAME_CHAR_ATTR) ?? "",
+      rect: rects[0],
+    };
   }
 
   function processContentHover(e: MouseEvent) {
@@ -748,6 +832,22 @@
 
   function handleContentMouseLeave() {
     clearHover();
+    // Not an immediate clear: the tooltip (position: fixed, higher
+    // z-index) visually overlaps part of viewer-frame despite being its
+    // sibling in the DOM, not a descendant — so moving the mouse onto the
+    // tooltip itself fires *this* mouseleave too (viewer-frame is no
+    // longer the topmost thing under the cursor, even though the cursor
+    // never left its geometric bounds). Clearing renameTooltip here
+    // unconditionally defeated processRenameHover's own grace timer
+    // entirely, closing the tooltip the instant the mouse reached for its
+    // "Open in Characters" link. Starting the same grace timer here
+    // instead gives the tooltip's onmouseenter a chance to cancel it.
+    if (!tooltipClearTimer) {
+      tooltipClearTimer = setTimeout(() => {
+        renameTooltip = undefined;
+        tooltipClearTimer = undefined;
+      }, 400);
+    }
   }
 
   function handleContentClick(e: MouseEvent) {
@@ -774,8 +874,17 @@
     editingRef = ref;
     editingHash = hash;
     editingElement = el;
-    editingOriginalText = normalizeDisplayText(el.textContent ?? "");
+    // Snapshot the "as seen" HTML (for cancelEdit's revert) *before*
+    // un-renaming — cancelling should bring back whatever was actually on
+    // screen, renamed names included. Un-rename happens on the live
+    // element right after, so everything read below (editingOriginalText,
+    // editingOriginalSentences) reflects the real underlying name, never
+    // the substitution — editing always operates on true original text,
+    // never on a display-time rename (see applyCharacterRenames/
+    // revertRenameDisplay in $lib/mod/rename.ts).
     editingOriginalHTML = el.innerHTML;
+    revertRenameDisplay(el);
+    editingOriginalText = normalizeDisplayText(el.textContent ?? "");
     editingOriginalSentences =
       kind === "paragraph"
         ? (currentLocated.find((p) => p.ref === ref)?.sentences.map((s) => ({
@@ -848,10 +957,22 @@
   function endEditMode() {
     if (editingElement) {
       const htmlEl = editingElement as HTMLElement;
-      htmlEl.contentEditable = "false";
+      // Listeners removed *before* turning contentEditable off: toggling it
+      // off while still focused can fire a real, synchronous blur right on
+      // this next line — with handleEditBlur still attached, that blur
+      // re-entered confirmEdit on every call to endEditMode, cancelEdit's
+      // included. Harmless when editingOriginalHTML and editingOriginalText
+      // described the same text (confirmEdit's next === original check
+      // caught it) — but cancelEdit restores editingOriginalHTML, which can
+      // carry a renamed character's display text (see enterEditMode), while
+      // editingOriginalText is always the true original — so this
+      // self-triggered confirmEdit found a real difference and silently
+      // saved the renamed text as a brand new sentence replacement right
+      // after the user hit Escape to cancel.
       htmlEl.removeEventListener("blur", handleEditBlur);
       htmlEl.removeEventListener("keydown", handleEditKeydown);
       htmlEl.removeEventListener("input", handleEditInput);
+      htmlEl.contentEditable = "false";
     }
     editingKind = undefined;
     editingRef = "";
@@ -887,6 +1008,63 @@
 
   function handleEditBlur() {
     void confirmEdit();
+  }
+
+  // Shared tail of every draft-mod mutation (sentence/paragraph edits below,
+  // and CharacterPanel's add/edit/delete via saveCharacters): update
+  // draftMod, propagate into activeMods, write to disk, then force a fresh
+  // chapter re-render so the change (structural or a rename) shows
+  // immediately.
+  async function persistDraftMod(updatedMod: BookMod) {
+    if (!draftModPath) return;
+    draftMod = updatedMod;
+    // Matched by meta.id, not by object identity (`===`): draftMod and
+    // activeMods are both $state, and Svelte 5's reactivity proxies objects
+    // as they're assigned into a $state container — draftMod's own proxy
+    // and the (separately proxied) copy of the same mod living inside
+    // activeMods are not guaranteed to be reference-equal even though they
+    // started life as the same object. A `===` match here silently found
+    // nothing, so activeMods never actually picked up the edit — the next
+    // chapter reload re-applied the *old* mod, which looked like the edit
+    // had reverted even though it both typed and saved correctly.
+    activeMods = activeMods.map((m) => (m.meta.id === updatedMod.meta.id ? updatedMod : m));
+
+    try {
+      await writeTextFile(draftModPath, JSON.stringify(updatedMod, null, 2));
+    } catch (e) {
+      modStatus = `Failed to save mod: ${e instanceof Error ? e.message : String(e)}`;
+    }
+
+    // Forces a fresh re-apply of activeMods (and character renames) against
+    // the current chapter so the change shows immediately.
+    currentSpineIndex = -1;
+    await goToChapter(currentChapterIndex);
+  }
+
+  async function saveCharacters(characters: BookModCharacter[]) {
+    if (!draftMod) return;
+    await persistDraftMod({ ...draftMod, characters });
+  }
+
+  async function scanCharacterAppearances(character: BookModCharacter): Promise<AliasAppearance[]> {
+    if (!book) return [];
+    const aliases = character.aliases.map((a) => a.original).filter(Boolean);
+    return scanBookForAliases(book, flatChapters, aliases);
+  }
+
+  // Navigates to an appearance's chapter and page, then briefly flashes the
+  // same sentence-hover outline setHover already draws for author mode —
+  // reused as-is rather than building a second highlight mechanism, since
+  // setHover itself doesn't require showModViz (only its *callers*, like
+  // processContentHover, gate on that).
+  async function jumpToAppearance(appearance: AliasAppearance) {
+    await goToChapter(appearance.chapterIndex);
+    const sentenceEl = currentLocated
+      .flatMap((p) => p.sentences)
+      .find((s) => s.ref === appearance.ref)?.element;
+    if (!sentenceEl) return;
+    goToPageInChapter(pageIndexForElement(sentenceEl) ?? currentPageInChapter);
+    setHover("sentence", sentenceEl);
   }
 
   async function confirmEdit() {
@@ -929,36 +1107,13 @@
     changes.push(...newChanges);
     const updatedMod: BookMod = { ...draftMod, changes };
 
-    draftMod = updatedMod;
-    // Matched by meta.id, not by object identity (`===`): draftMod and
-    // activeMods are both $state, and Svelte 5's reactivity proxies objects
-    // as they're assigned into a $state container — draftMod's own proxy
-    // and the (separately proxied) copy of the same mod living inside
-    // activeMods are not guaranteed to be reference-equal even though they
-    // started life as the same object. A `===` match here silently found
-    // nothing, so activeMods never actually picked up the edit — the next
-    // chapter reload re-applied the *old* mod, which looked like the edit
-    // had reverted even though it both typed and saved correctly.
-    activeMods = activeMods.map((m) => (m.meta.id === updatedMod.meta.id ? updatedMod : m));
-    const savePath = draftModPath;
-
     // Ends editing (and un-freezes hover tracking — see processContentHover)
     // synchronously, before any await below runs — otherwise a click landing
     // while the save/reload is still in flight would see the stale frozen
     // hoverInfo/hoveredElement from the edit that just finished and
     // immediately re-enter edit mode on it.
     endEditMode();
-
-    try {
-      await writeTextFile(savePath, JSON.stringify(updatedMod, null, 2));
-    } catch (e) {
-      modStatus = `Failed to save mod: ${e instanceof Error ? e.message : String(e)}`;
-    }
-
-    // Forces a fresh re-apply of activeMods against the current chapter so
-    // the edit shows immediately.
-    currentSpineIndex = -1;
-    await goToChapter(currentChapterIndex);
+    await persistDraftMod(updatedMod);
   }
 
   function handleEditKeydown(e: KeyboardEvent) {
@@ -1128,6 +1283,16 @@
       return undefined;
     }
     if (!el) return undefined;
+    return pageIndexForElement(el);
+  }
+
+  // Same geometry trick as pageIndexForAnchor (comparing a rendered
+  // element's position against contentEl's own, regardless of whatever
+  // transform contentEl currently carries — see goToPageInChapter), just
+  // generalized to any element rather than one found by anchor id. Used by
+  // jumpToAppearance to land on whichever page a found sentence is on.
+  function pageIndexForElement(el: Element): number | undefined {
+    if (!contentEl) return undefined;
     const contentRect = contentEl.getBoundingClientRect();
     const elRect = el.getBoundingClientRect();
     return Math.max(0, Math.floor((elRect.left - contentRect.left) / pageStep()));
@@ -1207,6 +1372,9 @@
     debugDiag = `chapter ${clamped}: ${located.length} paragraphs, ${sentenceCount} sentences located [${breakdown}]`;
 
     applyActiveMods(located);
+    // After structural changes, not before: a replaced/inserted sentence's
+    // new text should get renamed too, same as original text would.
+    applyCharacterRenames(contentEl, activeCharacters);
 
     const total = paginateChapter();
     const targetPage = opts?.toLastPage
@@ -1506,6 +1674,7 @@
   function closeOverlays() {
     showToc = false;
     showSettings = false;
+    showCharacters = false;
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -1515,10 +1684,10 @@
     // edited element) owns Escape/Enter for that case instead.
     if (editingElement) return;
     if (e.key === "Escape") {
-      if (showToc || showSettings) closeOverlays();
+      if (showToc || showSettings || showCharacters) closeOverlays();
       return;
     }
-    if (showToc || showSettings) return;
+    if (showToc || showSettings || showCharacters) return;
     if (e.key === "ArrowRight") {
       e.preventDefault();
       next();
@@ -1668,6 +1837,15 @@
       <button class:active={showSettings} onclick={() => (showSettings = !showSettings)}>
         Aa
       </button>
+      {#if authorMode}
+        <button
+          class:active={showCharacters}
+          data-testid="characters-toggle"
+          onclick={() => (showCharacters = !showCharacters)}
+        >
+          Characters
+        </button>
+      {/if}
     </header>
 
     {#if error}
@@ -1693,7 +1871,12 @@
       onmouseleave={handleContentMouseLeave}
       onclick={handleContentClick}
     >
-      <div class="viewer" data-testid="viewer-content" bind:this={contentEl}></div>
+      <div
+        class="viewer"
+        class:mod-viz={showModViz}
+        data-testid="viewer-content"
+        bind:this={contentEl}
+      ></div>
     </div>
 
     {#if changedPathD}
@@ -1711,6 +1894,37 @@
           class:editing={!!editingElement}
         />
       </svg>
+    {/if}
+
+    {#if renameTooltip}
+      <div
+        class="rename-tooltip"
+        role="tooltip"
+        style:top={`${renameTooltip.rect.top - 8}px`}
+        style:left={`${renameTooltip.rect.left}px`}
+        onmouseenter={() => {
+          if (tooltipClearTimer) {
+            clearTimeout(tooltipClearTimer);
+            tooltipClearTimer = undefined;
+          }
+        }}
+        onmouseleave={() => (renameTooltip = undefined)}
+      >
+        <span class="rename-tooltip-label">{renameTooltip.original} &rarr; {renameTooltip.replacement}</span>
+        {#if authorMode}
+          <button
+            class="rename-tooltip-link"
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => {
+              characterPanelTarget = renameTooltip?.charId;
+              showCharacters = true;
+              renameTooltip = undefined;
+            }}
+          >
+            Open in Characters
+          </button>
+        {/if}
+      </div>
     {/if}
 
     {#if editingRect}
@@ -1779,7 +1993,7 @@
       </button>
     {/if}
 
-    {#if showToc || showSettings}
+    {#if showToc || showSettings || showCharacters}
       <button
         class="scrim"
         onclick={closeOverlays}
@@ -1816,6 +2030,25 @@
             </button>
           {/each}
         </div>
+      </div>
+    {/if}
+
+    {#if showCharacters && draftMod}
+      <div
+        class="characters-panel"
+        transition:fly={{ x: 280, duration: 160, easing: cubicOut }}
+      >
+        <CharacterPanel
+          characters={draftMod.characters ?? []}
+          openCharacterId={characterPanelTarget}
+          onSave={saveCharacters}
+          onClose={() => {
+            showCharacters = false;
+            characterPanelTarget = undefined;
+          }}
+          onScanAppearances={scanCharacterAppearances}
+          onJumpTo={jumpToAppearance}
+        />
       </div>
     {/if}
   </div>
@@ -2262,6 +2495,18 @@
     caret-color: currentColor;
   }
 
+  /* A renamed character's name (see applyCharacterRenames) always shows the
+     replacement, in every view — this cue (what actually marks it as a
+     substitution rather than the character's real name) only shows with
+     Mod View on, same gating as the orange "changed" sentence highlight. */
+  .viewer.mod-viz :global([data-bookmod-renamed]) {
+    font-weight: 600;
+    color: var(--color-accent-text);
+    text-decoration: underline dotted var(--color-accent);
+    text-underline-offset: 2px;
+    cursor: help;
+  }
+
   .viewer :global(a) {
     color: var(--chapter-link, var(--color-accent));
   }
@@ -2552,6 +2797,52 @@
     color: var(--color-text-muted);
     min-width: 3ch;
     text-align: center;
+  }
+
+  /* Same overlay-panel pattern as .toc-panel, anchored to the opposite
+     edge: never reflows the content, slides in from the right instead of
+     the left. */
+  .characters-panel {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 320px;
+    z-index: 20;
+    overflow-y: auto;
+    padding: var(--space-4);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-panel);
+  }
+
+  /* Floats entirely above the renamed word's own line (translateY -100%,
+     not overlapping it) and is left normally interactive — moving the
+     mouse up into it to click "Open in Characters" just stops the
+     viewer-frame's own mousemove from firing while over it (a sibling
+     element, not a descendant), which leaves renameTooltip exactly as it
+     was rather than clearing it, so it doesn't vanish on approach. */
+  .rename-tooltip {
+    position: fixed;
+    transform: translateY(-100%);
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border-radius: var(--radius-sm);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-panel);
+    font-size: var(--text-sm);
+    white-space: nowrap;
+    z-index: 30;
+  }
+
+  .rename-tooltip-label {
+    color: var(--color-text);
+  }
+
+  .rename-tooltip-link {
+    padding: var(--space-1) var(--space-2);
+    font-size: var(--text-sm);
   }
 
   button {

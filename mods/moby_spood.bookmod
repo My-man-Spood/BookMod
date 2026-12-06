@@ -30,5 +30,16 @@
       "hash": "58c23251",
       "content": null
     }
+  ],
+  "characters": [
+    {
+      "id": "char-mxc73gvk",
+      "aliases": [
+        {
+          "original": "Ishmael",
+          "replacement": "My_man_Spood"
+        }
+      ]
+    }
   ]
 }

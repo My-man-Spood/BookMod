@@ -20,10 +20,26 @@ import type { LocatedParagraph } from "./locate";
 // language for "this is a mod-applied change, not original text").
 export const CHANGED_ATTR = "data-bookmod-changed";
 
+// Each alias carries its own replacement (not one shared replacement for
+// the whole character) — "Ron" -> "Sam" and "Won-Won" -> "Sammy Sam" are
+// independent pairs, not two spellings of the same substitution.
+export interface CharacterAlias {
+  original: string;
+  replacement: string;
+}
+
 export interface BookModCharacter {
   id: string;
-  replacement: string;
-  aliases: string[];
+  // First entry is conventionally the character's full name — not a
+  // separate field, so there's exactly one place aliases live, no risk of
+  // the "name" field and aliases[0] drifting apart.
+  aliases: CharacterAlias[];
+  // Disambiguation escape hatch for aliases that collide across characters
+  // (e.g. a bare "Barty Crouch" matching both Sr. and Jr.) — see
+  // docs/modding.md. Each entry is `${sentenceRef}:${aliasOriginal}`,
+  // excluding every match of that alias within that one sentence from this
+  // character's rename, rather than attempting real disambiguation.
+  excludedRefs?: string[];
 }
 
 export interface BookModChange {
