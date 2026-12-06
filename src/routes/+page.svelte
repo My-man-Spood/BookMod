@@ -2,8 +2,8 @@
   import { onDestroy, onMount, tick } from "svelte";
   import { fly } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
-  import { open, save, confirm } from "@tauri-apps/plugin-dialog";
-  import { readFile, writeTextFile } from "@tauri-apps/plugin-fs";
+  import { open, save, confirm } from "$lib/platform/dialog";
+  import { readFile, writeTextFile } from "$lib/platform/fs";
   import ePub from "epubjs";
   import type Book from "epubjs/types/book";
   import type { NavItem } from "epubjs/types/navigation";
@@ -1538,7 +1538,7 @@
 <main>
   {#if view === "library"}
     <header>
-      <button onclick={importBook} disabled={loading}>
+      <button data-testid="import-book" onclick={importBook} disabled={loading}>
         {loading ? "Opening..." : "+ Import EPUB"}
       </button>
     </header>
@@ -1559,6 +1559,7 @@
             <button
               class="tile-open"
               class:selected={selectedBook?.id === entry.id}
+              data-testid="book-tile"
               onclick={() => (selectedBook = selectedBook?.id === entry.id ? undefined : entry)}
             >
               {#if entry.coverDataUrl}
@@ -1596,7 +1597,7 @@
           {#if selectedBook.author}
             <p class="details-author">{selectedBook.author}</p>
           {/if}
-          <button class="details-read" onclick={() => openEntry(selectedBook!)} disabled={loading}>
+          <button class="details-read" data-testid="read-book" onclick={() => openEntry(selectedBook!)} disabled={loading}>
             {loading ? "Opening..." : "Read"}
           </button>
 
@@ -1604,17 +1605,18 @@
             <div class="details-mods-header">
               <span>Mods</span>
               <div class="details-mods-actions">
-                <button onclick={() => loadModFile(selectedBook!)}>Load Mod</button>
-                <button onclick={() => createMod(selectedBook!)}>Create Mod</button>
+                <button data-testid="load-mod" onclick={() => loadModFile(selectedBook!)}>Load Mod</button>
+                <button data-testid="create-mod" onclick={() => createMod(selectedBook!)}>Create Mod</button>
               </div>
             </div>
             {#if selectedBook.mods && selectedBook.mods.length > 0}
               <ul class="mod-list">
                 {#each selectedBook.mods as mod (mod.path)}
                   <li>
-                    <span class="mod-name">{mod.name}</span>
+                    <span class="mod-name" data-testid="mod-list-name">{mod.name}</span>
                     <button
                       class="mod-edit"
+                      data-testid="mod-list-edit"
                       onclick={() => editMod(selectedBook!, mod)}
                       aria-label={`Edit ${mod.name}`}
                       disabled={loading}
@@ -1623,6 +1625,7 @@
                     </button>
                     <button
                       class="mod-remove"
+                      data-testid="mod-list-remove"
                       onclick={() => removeModFromBook(selectedBook!, mod.path)}
                       aria-label={`Remove ${mod.name}`}
                     >
@@ -1640,7 +1643,7 @@
     </div>
   {:else}
     <header>
-      <button onclick={backToLibrary}>&larr; Library</button>
+      <button data-testid="back-to-library" onclick={backToLibrary}>&larr; Library</button>
       <button
         class:active={showToc}
         onclick={() => (showToc = !showToc)}
@@ -1654,6 +1657,7 @@
       {/if}
       <button
         class:active={showModViz}
+        data-testid="mod-view-toggle"
         onclick={() => {
           showModViz = !showModViz;
           updateChangedHighlights();
@@ -1683,12 +1687,13 @@
     <div
       class="viewer-frame"
       role="document"
+      data-testid="viewer-frame"
       bind:this={viewerFrameEl}
       onmousemove={handleContentMouseMove}
       onmouseleave={handleContentMouseLeave}
       onclick={handleContentClick}
     >
-      <div class="viewer" bind:this={contentEl}></div>
+      <div class="viewer" data-testid="viewer-content" bind:this={contentEl}></div>
     </div>
 
     {#if changedPathD}

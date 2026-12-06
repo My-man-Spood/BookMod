@@ -1,4 +1,4 @@
-import { Store } from "@tauri-apps/plugin-store";
+import { loadStore, type SimpleStore } from "./platform/store";
 
 export type ThemeName = "light" | "dark" | "sepia";
 
@@ -21,11 +21,11 @@ export const THEME_COLORS: Record<ThemeName, { background: string; color: string
 const STORE_PATH = "settings.json";
 const SETTINGS_KEY = "reader";
 
-let storePromise: Promise<Store> | undefined;
+let storePromise: Promise<SimpleStore> | undefined;
 
-function getStore(): Promise<Store> {
+function getStore(): Promise<SimpleStore> {
   if (!storePromise) {
-    storePromise = Store.load(STORE_PATH);
+    storePromise = loadStore(STORE_PATH);
   }
   return storePromise;
 }

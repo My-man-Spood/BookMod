@@ -1,0 +1,17 @@
+{
+  "schema": "1.0",
+  "splitter": "1.0",
+  "meta": {
+    "id": "test-ishmael-rename",
+    "name": "Apply-engine smoke test",
+    "version": "1.0",
+    "description": "Replaces the opening sentence to confirm the apply engine resolves refs and mutates the DOM correctly."
+  },
+  "target": {
+    "title": "Moby Dick; Or, The Whale"
+  },
+  "changes": [
+    { "ref": "5:2:1", "hash": "58b12e98", "content": "Call me Spood." },
+    { "ref": "5:2:2", "hash": "000ad12c", "content": "Some years ago, bored out of my mind on a Tuesday, I decided this was a great idea." }
+  ]
+}

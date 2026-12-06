@@ -1,4 +1,4 @@
-import { Store } from "@tauri-apps/plugin-store";
+import { loadStore, type SimpleStore } from "./platform/store";
 
 // A mod attached to a book in the library — a reference to the .bookmod
 // file on disk (re-read each time the book is opened), the same way
@@ -22,11 +22,11 @@ export interface BookEntry {
 const STORE_PATH = "library.json";
 const BOOKS_KEY = "books";
 
-let storePromise: Promise<Store> | undefined;
+let storePromise: Promise<SimpleStore> | undefined;
 
-function getStore(): Promise<Store> {
+function getStore(): Promise<SimpleStore> {
   if (!storePromise) {
-    storePromise = Store.load(STORE_PATH);
+    storePromise = loadStore(STORE_PATH);
   }
   return storePromise;
 }
